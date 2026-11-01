@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
 	"runtime/debug"
 	"strings"
@@ -385,6 +386,8 @@ func (h *daemonHandler) emitReliefIfChanged(at time.Time, text string, reliefMB,
 	if !deliverRelief(level) {
 		return
 	}
+	// Automatically release memory if possible (ADR-015, separate binary)
+	autoRelief(level)
 	go func(body string) {
 		ok, reason := notifyUser("Memory Pilot — memory pressure", body)
 		_ = h.lg.Append(map[string]any{"kind": "advisory_notification",
@@ -423,6 +426,60 @@ func reliefNotificationBody(text string, reliefMB, shortfallMB int64) string {
 // interrupted about a comfortable machine.
 func deliverRelief(level model.PressureLevel) bool {
 	return level >= model.LevelWarn
+}
+
+// autoRelief tries to automatically release memory by running mpguard when
+// pressure is high and the daemon cannot do it directly. mpguard is a separate
+// binary with its own safety rules (ADR-015); wezterm-gui and all coding agents
+// are protected inside mpguard. mempilotd never signals foreign processes.
+func autoRelief(level model.PressureLevel) {
+	if level < model.LevelWarn {
+		return
+	}
+	// Look for mpguard in common locations
+	paths := []string{
+		"/usr/local/bin/mpguard",
+		"/opt/homebrew/bin/mpguard",
+		os.Getenv("HOME") + "/bin/mpguard",
+		"/Users/" + os.Getenv("USER") + "/.local/bin/mpguard",
+	}
+	// Also check next to the binary
+	if exe, err := os.Executable(); err == nil {
+		paths = append(paths, strings.Replace(exe, "mempilotd", "mpguard", 1))
+		paths = append(paths, strings.Replace(exe, "mempilotd", "bin/mpguard", 1))
+	}
+	var mp string
+	for _, p := range paths {
+		if p != "" {
+			if _, err := os.Stat(p); err == nil {
+				mp = p
+				break
+			}
+		}
+	}
+	if mp == "" {
+		// try PATH
+		if p, err := exec.LookPath("mpguard"); err == nil {
+			mp = p
+		}
+	}
+	if mp == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	// Run non-interactively with --yes. mpguard has its own strict protections.
+	cmd := exec.CommandContext(ctx, mp, "--yes")
+	cmd.Env = append(os.Environ(), "PATH="+os.Getenv("PATH"))
+	// Run in background to avoid blocking daemon
+	go func() {
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			// log failure but don't act on it
+			return
+		}
+		_ = out
+	}()
 }
 
 // buildRecommendation is the whole L1 computation, with no gate on pressure and

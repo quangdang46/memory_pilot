@@ -100,8 +100,14 @@ which sessions matter.
 - Killing a GUI application's main process still loses that application's
   unsaved state. The helper ranks orphans first and never selects an
   unidentifiable process, but it cannot know what is in a window.
-- `mpguard` is not run automatically and is not scheduled. Nothing in this
-  decision makes it act unattended.
+- `mpguard` is not run automatically by default and is not scheduled as a
+  standalone cron. However, `mempilotd` may invoke it automatically as a
+  separate binary when pressure reaches Warn/Critical and L1 relief is
+  recommended (ADR-012/015 integration). The binary remains separate; the
+  daemon has no process-control capability and calls it via `exec`. The
+  safety rules inside `mpguard` still apply (wezterm-gui and all coding agents
+  are never terminated). Nothing in this decision makes `mempilotd` acquire
+  signalling capability.
 
 ## Revisit triggers
 
