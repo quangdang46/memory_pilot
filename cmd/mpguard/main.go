@@ -95,7 +95,22 @@ func main() {
 		}
 		extraKeep[strings.ToLower(k)] = true
 	}
-	protectedPids := keepProtectedPids(snap, extraKeep, keepPorts)
+	// Two built-in protections beyond the name lists, both from evidence
+	// rather than heuristics:
+	//
+	//  1. Every process holding a TCP LISTEN socket. A listener is serving
+	//     someone — the trading dashboard (:8765), the MT5 bridge (:22335),
+	//     agent MCP servers — and between requests it is indistinguishable
+	//     from an abandoned process to the idle heuristic. Killing it breaks
+	//     its clients silently.
+	//  2. The whole subtree of every kept process (keepProtectedPids).
+	listeners, err := listeningServicePids()
+	if err != nil {
+		// Cannot enumerate listeners ⇒ cannot tell a service from an
+		// orphan. Missing evidence never authorises a kill (SI-4).
+		fatal("cannot enumerate listening sockets: %v", err)
+	}
+	protectedPids := keepProtectedPids(snap, extraKeep, keepPorts, listeners)
 
 	cands := selectVictims(snap, int64(*minMB)<<20, extraKeep)
 	if len(protectedPids) > 0 {
@@ -446,8 +461,11 @@ func isProtectedProcess(name, exe string, extra map[string]bool) bool {
 // on a kept port, and every descendant of both. The descendant step matters:
 // killing a kept service's parent would orphan its children into the
 // "parent gone" bucket, where the next run would kill them anyway.
-func keepProtectedPids(snap model.ProcessSnapshot, keepNames map[string]bool, keepPorts []string) map[int32]bool {
+func keepProtectedPids(snap model.ProcessSnapshot, keepNames map[string]bool, keepPorts []string, listeners map[int32]bool) map[int32]bool {
 	roots := map[int32]bool{}
+	for pid := range listeners {
+		roots[pid] = true
+	}
 	for _, pid := range listeningPids(keepPorts) {
 		roots[pid] = true
 	}
@@ -502,6 +520,25 @@ func keepMatch(p model.ProcessSample, keep map[string]bool) bool {
 	return false
 }
 
+// listeningServicePids returns every pid holding a TCP LISTEN socket. One
+// lsof call for the whole table; UDP is not covered (no LISTEN state), which
+// is stated rather than implied.
+func listeningServicePids() (map[int32]bool, error) {
+	out := map[int32]bool{}
+	// Absolute path: the daemon's launchd PATH is minimal, and a missing
+	// lsof must be an error, not a silent empty protection set.
+	b, err := exec.Command("/usr/sbin/lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-t").Output()
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range strings.Fields(string(b)) {
+		if pid, err := strconv.Atoi(f); err == nil && pid > 0 {
+			out[int32(pid)] = true
+		}
+	}
+	return out, nil
+}
+
 // listeningPids asks lsof which processes hold the kept ports. A port that
 // cannot be resolved protects nothing — missing evidence never widens a
 // kill (SI-4), and here the safe direction is simply "no extra protection".
@@ -512,7 +549,7 @@ func listeningPids(ports []string) []int32 {
 		if port == "" {
 			continue
 		}
-		b, err := exec.Command("lsof", "-nP", "-tiTCP:"+port, "-sTCP:LISTEN").Output()
+		b, err := exec.Command("/usr/sbin/lsof", "-nP", "-tiTCP:"+port, "-sTCP:LISTEN").Output()
 		if err != nil {
 			continue
 		}

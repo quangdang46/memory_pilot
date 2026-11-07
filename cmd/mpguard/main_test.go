@@ -163,8 +163,14 @@ func TestKeepProtectsDescendants(t *testing.T) {
 		proc(703, 1, "node", "/usr/local/bin/node", 1909, 264000, 24),   // unrelated orphan
 	)
 	keep := map[string]bool{"metatrader": true}
-	protected := keepProtectedPids(snap, keep, nil)
-	for _, pid := range []int32{700, 701, 702} {
+	// pid 704 simulates a process discovered only via its LISTEN socket —
+	// no name or path gives it away, which is exactly the trading dashboard
+	// and MT5 bridge case.
+	snap.Processes = append(snap.Processes,
+		proc(704, 1, "node", "/usr/local/bin/node", 900, 90000, 1),
+		proc(705, 704, "helper", "/opt/helper/bin/helper", 900, 90000, 1))
+	protected := keepProtectedPids(snap, keep, nil, map[int32]bool{704: true})
+	for _, pid := range []int32{700, 701, 702, 704, 705} {
 		if !protected[pid] {
 			t.Fatalf("pid %d in kept subtree not protected", pid)
 		}
