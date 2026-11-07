@@ -31,9 +31,19 @@ var defaults = Defaults{
 func DefaultsForTests() Defaults { return defaults }
 
 type Config struct {
-	DataRoot  string   `json:"data_root"`
-	Mode      string   `json:"mode"` // observe | enforce
-	Overrides Defaults `json:"overrides"`
+	DataRoot   string      `json:"data_root"`
+	Mode       string      `json:"mode"` // observe | enforce
+	Overrides  Defaults    `json:"overrides"`
+	AutoRelief *AutoRelief `json:"autorelief"`
+}
+
+// AutoRelief configures the daemon's automatic invocation of mpguard
+// (ADR-015). Keep lists process names, executable-path fragments, and
+// "port:N" entries — each protects that process and its whole subtree from
+// termination. nil AutoRelief means enabled with no keeps.
+type AutoRelief struct {
+	Enabled *bool    `json:"enabled"` // nil = enabled
+	Keep    []string `json:"keep"`
 }
 
 func DefaultConfig(dataRoot string) Config {

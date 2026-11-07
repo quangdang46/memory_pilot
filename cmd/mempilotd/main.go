@@ -9,7 +9,6 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"os/exec"
 	"os/signal"
 	"runtime/debug"
 	"strings"
@@ -153,8 +152,14 @@ func run(dataRoot, cfgPath string) error {
 	pipe := pipeline.New(pipeline.Config{WindowS: attributionWindowS},
 		lg, eng, ex, ver)
 
+	autoReliefEnabled := cfg.AutoRelief == nil || cfg.AutoRelief.Enabled == nil || *cfg.AutoRelief.Enabled
+	var autoReliefKeep []string
+	if cfg.AutoRelief != nil {
+		autoReliefKeep = cfg.AutoRelief.Keep
+	}
 	handler := &daemonHandler{lg: lg, mon: mon, dataRoot: cfg.DataRoot, mode: cfg.Mode,
-		pipe: pipe, registry: reg, plat: plat, startedAt: time.Now()}
+		pipe: pipe, registry: reg, plat: plat, startedAt: time.Now(),
+		autoReliefEnabled: autoReliefEnabled, autoReliefKeep: autoReliefKeep}
 
 	// supervisor main loop: two-cadence collection, quality-stamped, into ledger
 	go mon.Run(ctx, lg.SizeBytes)
@@ -386,8 +391,11 @@ func (h *daemonHandler) emitReliefIfChanged(at time.Time, text string, reliefMB,
 	if !deliverRelief(level) {
 		return
 	}
-	// Automatically release memory if possible (ADR-015, separate binary)
-	autoRelief(level)
+	// Automatically release memory if possible (ADR-015, separate binary).
+	// Every invocation and its outcome is written to the ledger as
+	// auto_relief — an autonomous kill with no record is indistinguishable
+	// from a bug.
+	h.autoRelief(level)
 	go func(body string) {
 		ok, reason := notifyUser("Memory Pilot — memory pressure", body)
 		_ = h.lg.Append(map[string]any{"kind": "advisory_notification",
@@ -428,59 +436,10 @@ func deliverRelief(level model.PressureLevel) bool {
 	return level >= model.LevelWarn
 }
 
-// autoRelief tries to automatically release memory by running mpguard when
-// pressure is high and the daemon cannot do it directly. mpguard is a separate
-// binary with its own safety rules (ADR-015); wezterm-gui and all coding agents
-// are protected inside mpguard. mempilotd never signals foreign processes.
-func autoRelief(level model.PressureLevel) {
-	if level < model.LevelWarn {
-		return
-	}
-	// Look for mpguard in common locations
-	paths := []string{
-		"/usr/local/bin/mpguard",
-		"/opt/homebrew/bin/mpguard",
-		os.Getenv("HOME") + "/bin/mpguard",
-		"/Users/" + os.Getenv("USER") + "/.local/bin/mpguard",
-	}
-	// Also check next to the binary
-	if exe, err := os.Executable(); err == nil {
-		paths = append(paths, strings.Replace(exe, "mempilotd", "mpguard", 1))
-		paths = append(paths, strings.Replace(exe, "mempilotd", "bin/mpguard", 1))
-	}
-	var mp string
-	for _, p := range paths {
-		if p != "" {
-			if _, err := os.Stat(p); err == nil {
-				mp = p
-				break
-			}
-		}
-	}
-	if mp == "" {
-		// try PATH
-		if p, err := exec.LookPath("mpguard"); err == nil {
-			mp = p
-		}
-	}
-	if mp == "" {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	defer cancel()
-	// Run non-interactively with --yes. mpguard has its own strict protections.
-	cmd := exec.CommandContext(ctx, mp, "--yes")
-	cmd.Env = append(os.Environ(), "PATH="+os.Getenv("PATH"))
-	// Run in background to avoid blocking daemon
-	go func() {
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			// log failure but don't act on it
-			return
-		}
-		_ = out
-	}()
-}
+// autoRelief lives in autorelief.go: it finds the mpguard helper, runs it
+// with --json, and records the full outcome to the ledger. mempilotd never
+// signals a foreign process itself (SI-1); mpguard is a separate binary with
+// its own protection lists (ADR-015).
 
 // buildRecommendation is the whole L1 computation, with no gate on pressure and
 // no cooldown. recommendRelief wraps it for the automatic path; the `relief` IPC
@@ -831,6 +790,9 @@ type daemonHandler struct {
 	lastReliefAt                   time.Time
 	lastReliefText                 string
 	lastReliefLevel                model.PressureLevel
+	lastAutoReliefAt               time.Time
+	autoReliefEnabled              bool
+	autoReliefKeep                 []string
 	windowStart                    time.Time
 	lastSample                     model.SystemSample
 	lastForecast                   model.Forecast

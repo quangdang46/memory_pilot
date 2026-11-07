@@ -16,10 +16,13 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -55,7 +58,10 @@ func main() {
 	yes := flag.Bool("yes", false, "actually terminate (required; without it nothing is killed)")
 	minMB := flag.Int("min-mb", 256, "smallest footprint worth acting on, in MB")
 	maxN := flag.Int("max", 10, "stop after this many processes")
-	keep := flag.String("keep", "", "comma-separated base names to never touch (added to the built-in list)")
+	keep := flag.String("keep", "", "comma-separated names or exe-path substrings to never touch; 'port:N' protects the process listening on TCP port N and its children")
+	jsonOut := flag.Bool("json", false, "emit a machine-readable report on stdout instead of text")
+	escalateAfter := flag.Duration("escalate-after", 0,
+		"wait this long after SIGTERM, then SIGKILL survivors (0 = never escalate)")
 	flag.Parse()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -70,19 +76,56 @@ func main() {
 		fatal("process scan failed: %v", err)
 	}
 
+	// --keep entries come in two shapes: plain names/path fragments, and
+	// "port:N" which protects whatever is listening on that TCP port. The
+	// port form exists because the thing worth keeping is often identified
+	// by the service it provides, not by its process name — measured: the
+	// dev server on :20128 is an anonymous `node` that looks exactly like
+	// the abandoned node processes the tool exists to remove.
 	extraKeep := map[string]bool{}
+	var keepPorts []string
 	for _, k := range strings.Split(*keep, ",") {
-		if k = strings.TrimSpace(k); k != "" {
-			extraKeep[strings.ToLower(k)] = true
+		k = strings.TrimSpace(k)
+		if k == "" {
+			continue
 		}
+		if strings.HasPrefix(k, "port:") {
+			keepPorts = append(keepPorts, strings.TrimPrefix(k, "port:"))
+			continue
+		}
+		extraKeep[strings.ToLower(k)] = true
 	}
+	protectedPids := keepProtectedPids(snap, extraKeep, keepPorts)
 
 	cands := selectVictims(snap, int64(*minMB)<<20, extraKeep)
+	if len(protectedPids) > 0 {
+		kept := cands[:0]
+		for _, c := range cands {
+			if !protectedPids[c.pid] {
+				kept = append(kept, c)
+			}
+		}
+		cands = kept
+	}
 	if len(cands) > *maxN {
 		cands = cands[:*maxN]
 	}
+	report := mpguardReport{DryRun: *dryRun || !*yes}
+	for _, c := range cands {
+		report.Victims = append(report.Victims, victimJSON{
+			Pid: c.pid, Name: c.name, Exe: c.exe,
+			FootprintMB: c.footprint >> 20,
+			IdleS:       int64(c.idle.Seconds()), AgeS: int64(c.age.Seconds()),
+		})
+		report.TotalMB += c.footprint >> 20
+	}
 	if len(cands) == 0 {
-		fmt.Println("nothing qualifies: no process is large, idle, old enough, and unprotected")
+		report.Note = "nothing qualifies: no process is large, idle, old enough, and unprotected"
+		if *jsonOut {
+			printJSON(report)
+		} else {
+			fmt.Println(report.Note)
+		}
 		return
 	}
 
@@ -90,42 +133,126 @@ func main() {
 	for _, c := range cands {
 		total += c.footprint
 	}
-	fmt.Printf("candidates: %d process(es), %d MB total\n\n", len(cands), total>>20)
-	for _, c := range cands {
-		// Both durations round to the same unit. Rounding age to the minute
-		// while showing idle to the second printed "idle 20m3s of 20m0s life",
-		// which reads as an arithmetic bug and undermines every number beside
-		// it.
-		fmt.Printf("  pid %-7d %-38s %5d MB   idle %s of %s life, %.1fs CPU total\n",
-			c.pid, truncate(c.name, 38), c.footprint>>20,
-			roundMinutes(c.idle), roundMinutes(c.age), c.cpuTotal)
-		fmt.Printf("      %s\n", c.exe)
+	if !*jsonOut {
+		fmt.Printf("candidates: %d process(es), %d MB total\n\n", len(cands), total>>20)
+		for _, c := range cands {
+			// Both durations round to the same unit. Rounding age to the minute
+			// while showing idle to the second printed "idle 20m3s of 20m0s life",
+			// which reads as an arithmetic bug and undermines every number beside
+			// it.
+			fmt.Printf("  pid %-7d %-38s %5d MB   idle %s of %s life, %.1fs CPU total\n",
+				c.pid, truncate(c.name, 38), c.footprint>>20,
+				roundMinutes(c.idle), roundMinutes(c.age), c.cpuTotal)
+			fmt.Printf("      %s\n", c.exe)
+		}
 	}
 
 	if *dryRun || !*yes {
-		fmt.Printf("\nnothing was killed.")
-		if !*yes {
-			fmt.Printf(" re-run with --yes to terminate these processes.")
+		if *jsonOut {
+			printJSON(report)
+		} else {
+			fmt.Printf("\nnothing was killed.")
+			if !*yes {
+				fmt.Printf(" re-run with --yes to terminate these processes.")
+			}
+			fmt.Println()
 		}
-		fmt.Println()
 		return
 	}
 
-	fmt.Println()
 	var killed, failed int
 	for _, c := range cands {
-		if err := syscall.Kill(int(c.pid), syscall.SIGTERM); err != nil {
-			fmt.Printf("  pid %-7d failed: %v\n", c.pid, err)
+		if err := signalProcess(c.pid, syscall.SIGTERM); err != nil {
+			if !*jsonOut {
+				fmt.Printf("  pid %-7d failed: %v\n", c.pid, err)
+			}
+			report.Failed = append(report.Failed, killJSON{
+				Pid: c.pid, Name: c.name, FootprintMB: c.footprint >> 20,
+				Signal: "TERM", Error: err.Error(),
+			})
 			failed++
 			continue
 		}
-		fmt.Printf("  pid %-7d SIGTERM sent\n", c.pid)
+		if !*jsonOut {
+			fmt.Printf("  pid %-7d SIGTERM sent\n", c.pid)
+		}
+		report.Killed = append(report.Killed, killJSON{
+			Pid: c.pid, Name: c.name, FootprintMB: c.footprint >> 20, Signal: "TERM",
+		})
 		killed++
 	}
-	fmt.Printf("\n%d terminated, %d failed\n", killed, failed)
-	if failed > 0 {
-		os.Exit(1)
+	if *escalateAfter > 0 && len(report.Killed) > 0 {
+		// A process that ignores SIGTERM still holds its memory. Give it a
+		// bounded grace, then finish the job — an orphaned idle process has
+		// no state worth preserving, which is the whole reason it qualified.
+		time.Sleep(*escalateAfter)
+		for i := range report.Killed {
+			k := &report.Killed[i]
+			if k.Signal != "TERM" {
+				continue
+			}
+			if signalProcess(k.Pid, 0) != nil {
+				continue // already gone
+			}
+			if signalProcess(k.Pid, syscall.SIGKILL) != nil {
+				continue
+			}
+			k.Signal = "KILL"
+			if !*jsonOut {
+				fmt.Printf("  pid %-7d SIGKILL after %s grace\n", k.Pid, escalateAfter)
+			}
+		}
 	}
+	if *jsonOut {
+		printJSON(report)
+	} else {
+		fmt.Printf("\n%d terminated, %d failed\n", killed, failed)
+		if failed > 0 {
+			os.Exit(1)
+		}
+	}
+}
+
+// mpguardReport is the machine-readable contract mempilotd consumes. The
+// daemon cannot see what mpguard did any other way — its own ledger must
+// record every autonomous kill (SI-5), and stdout is the only channel.
+type mpguardReport struct {
+	DryRun  bool         `json:"dry_run"`
+	Note    string       `json:"note,omitempty"`
+	TotalMB int64        `json:"total_mb"`
+	Victims []victimJSON `json:"victims"`
+	Killed  []killJSON   `json:"killed"`
+	Failed  []killJSON   `json:"failed"`
+}
+
+type victimJSON struct {
+	Pid         int32  `json:"pid"`
+	Name        string `json:"name"`
+	Exe         string `json:"exe"`
+	FootprintMB int64  `json:"footprint_mb"`
+	IdleS       int64  `json:"idle_s"`
+	AgeS        int64  `json:"age_s"`
+}
+
+type killJSON struct {
+	Pid         int32  `json:"pid"`
+	Name        string `json:"name"`
+	FootprintMB int64  `json:"footprint_mb"`
+	Signal      string `json:"signal"`
+	Error       string `json:"error,omitempty"`
+}
+
+func printJSON(r mpguardReport) {
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(r)
+}
+
+// signalProcess is the ONLY call site in this binary that can signal a
+// process (ST-1 allowlist: exactly one). Every signal — TERM, the liveness
+// probe (sig 0), KILL — goes through here so the audit sees one place.
+func signalProcess(pid int32, sig syscall.Signal) error {
+	return syscall.Kill(int(pid), sig)
 }
 
 // victim is one process mpguard is willing to terminate.
@@ -264,6 +391,11 @@ var protectedNames = map[string]bool{
 	"kitty": true, "tmux": true, "sshd": true,
 	// this tool and the daemon it works with
 	"mpguard": true, "mempilot": true, "mempilotd": true, "launchd": true,
+	// containers and VMs: their state does not come back by relaunching the
+	// app, and an idle database is still a database the owner is using
+	"docker": true, "com.docker.backend": true, "com.docker.virtualization": true,
+	"vpnkit": true, "qemu-system-x86_64": true, "qemu-system-aarch64": true,
+	"utm": true, "vmware-vmx": true, "prl_vm_app": true, "virtualbox": true,
 }
 
 // protectedAgentNames are the coding agents. Killing one destroys in-flight
@@ -288,8 +420,16 @@ func isProtectedProcess(name, exe string, extra map[string]bool) bool {
 	// Match every path segment: an agent may run as .../versions/2.1.312, and
 	// the npm-installed agents carry a .exe suffix even on macOS
 	// (opencode.exe), so the bare name alone does not match.
-	for _, seg := range strings.Split(exe, "/") {
+	low := strings.ToLower(exe)
+	for _, seg := range strings.Split(low, "/") {
 		if protectedKey(seg, extra) {
+			return true
+		}
+	}
+	// Owner-supplied keeps also match as path fragments: "metatrader" must
+	// protect "…/MetaTrader 5.app/…/wine" whose segments never equal it.
+	for k := range extra {
+		if k != "" && strings.Contains(low, k) {
 			return true
 		}
 	}
@@ -299,6 +439,90 @@ func isProtectedProcess(name, exe string, extra map[string]bool) bool {
 		}
 	}
 	return false
+}
+
+// keepProtectedPids resolves --keep into the set of pids that must survive:
+// the processes matching a keep name/path fragment, the processes listening
+// on a kept port, and every descendant of both. The descendant step matters:
+// killing a kept service's parent would orphan its children into the
+// "parent gone" bucket, where the next run would kill them anyway.
+func keepProtectedPids(snap model.ProcessSnapshot, keepNames map[string]bool, keepPorts []string) map[int32]bool {
+	roots := map[int32]bool{}
+	for _, pid := range listeningPids(keepPorts) {
+		roots[pid] = true
+	}
+	for _, p := range snap.Processes {
+		if keepMatch(p, keepNames) {
+			roots[p.Identity.Pid] = true
+		}
+	}
+	if len(roots) == 0 {
+		return roots
+	}
+	children := map[int32][]int32{}
+	for _, p := range snap.Processes {
+		children[p.Identity.Ppid] = append(children[p.Identity.Ppid], p.Identity.Pid)
+	}
+	queue := make([]int32, 0, len(roots))
+	for pid := range roots {
+		queue = append(queue, pid)
+	}
+	for len(queue) > 0 {
+		pid := queue[0]
+		queue = queue[1:]
+		for _, ch := range children[pid] {
+			if !roots[ch] {
+				roots[ch] = true
+				queue = append(queue, ch)
+			}
+		}
+	}
+	return roots
+}
+
+// keepMatch reports whether one process matches an owner-supplied keep
+// entry, by name or by fragment of its executable path.
+func keepMatch(p model.ProcessSample, keep map[string]bool) bool {
+	if len(keep) == 0 {
+		return false
+	}
+	name := strings.ToLower(p.Identity.Name)
+	if name == "" {
+		name = strings.ToLower(baseName(p.Identity.Executable))
+	}
+	low := strings.ToLower(p.Identity.Executable)
+	for k := range keep {
+		if k == "" {
+			continue
+		}
+		if name == k || strings.Contains(low, k) {
+			return true
+		}
+	}
+	return false
+}
+
+// listeningPids asks lsof which processes hold the kept ports. A port that
+// cannot be resolved protects nothing — missing evidence never widens a
+// kill (SI-4), and here the safe direction is simply "no extra protection".
+func listeningPids(ports []string) []int32 {
+	var out []int32
+	for _, port := range ports {
+		port = strings.TrimSpace(port)
+		if port == "" {
+			continue
+		}
+		b, err := exec.Command("lsof", "-nP", "-tiTCP:"+port, "-sTCP:LISTEN").Output()
+		if err != nil {
+			continue
+		}
+		for _, f := range strings.Fields(string(b)) {
+			if pid, err := strconv.Atoi(f); err == nil && pid > 0 {
+				out = append(out, int32(pid))
+			}
+		}
+	}
+	return out
 }
 
 // protectedKey reports whether one name belongs to a protected process.

@@ -1,11 +1,13 @@
 BINARY := mempilotd
 CLI := mempilot
+GUARD := mpguard
 
 .PHONY: build test vet gates ci clean
 
 build:
 	CGO_ENABLED=0 go build -o bin/$(BINARY) ./cmd/$(BINARY)
 	CGO_ENABLED=0 go build -o bin/$(CLI) ./cmd/$(CLI)
+	CGO_ENABLED=0 go build -o bin/$(GUARD) ./cmd/$(GUARD)
 
 test:
 	CGO_ENABLED=0 go test ./...

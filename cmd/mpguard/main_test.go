@@ -140,6 +140,53 @@ func TestIdleNeverExceedsLifetime(t *testing.T) {
 	}
 }
 
+// The owner keeps MetaTrader 5 by path fragment: its processes run as `wine`
+// binaries under "MetaTrader 5.app", which no exact-name list can express.
+func TestKeepMatchesPathFragment(t *testing.T) {
+	exe := "/Applications/MetaTrader 5.app/Contents/SharedSupport/wine/lib/wine/x86_64-unix/wine"
+	if !isProtectedProcess("wine", exe, map[string]bool{"metatrader": true}) {
+		t.Fatal("keep fragment 'metatrader' did not protect the MT5 wine process")
+	}
+	if isProtectedProcess("wine", exe, nil) {
+		t.Fatal("unkept wine process should remain selectable")
+	}
+}
+
+// A kept process's children are part of the same workload. Killing the
+// parent would orphan them into the "parent gone" bucket, where the next
+// run kills them anyway — protection must cover the subtree.
+func TestKeepProtectsDescendants(t *testing.T) {
+	snap := snapOf(
+		proc(700, 1, "metatrader", "/Applications/MetaTrader 5.app/Contents/MacOS/MetaTrader 5", 900, 90000, 1),
+		proc(701, 700, "wine", "/opt/wine/bin/wine", 900, 90000, 1),     // child, exe doesn't match keep
+		proc(702, 701, "wine64", "/opt/wine/bin/wine64", 900, 90000, 1), // grandchild
+		proc(703, 1, "node", "/usr/local/bin/node", 1909, 264000, 24),   // unrelated orphan
+	)
+	keep := map[string]bool{"metatrader": true}
+	protected := keepProtectedPids(snap, keep, nil)
+	for _, pid := range []int32{700, 701, 702} {
+		if !protected[pid] {
+			t.Fatalf("pid %d in kept subtree not protected", pid)
+		}
+	}
+	if protected[703] {
+		t.Fatal("unrelated process swept into keep set")
+	}
+	// And the pid filter actually removes them from the candidate list.
+	cands := selectVictims(snap, 256<<20, keep)
+	kept := cands[:0]
+	for _, c := range cands {
+		if !protected[c.pid] {
+			kept = append(kept, c)
+		}
+	}
+	for _, c := range kept {
+		if c.pid == 701 || c.pid == 702 {
+			t.Fatalf("kept descendant %d still a candidate", c.pid)
+		}
+	}
+}
+
 // The -keep flag adds names without removing any built-in protection.
 func TestExtraKeepIsAdditive(t *testing.T) {
 	snap := snapOf(proc(500, 1, "mybuild", "/opt/bin/mybuild", 900, 264000, 1))
