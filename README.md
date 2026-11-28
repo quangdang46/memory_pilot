@@ -4,41 +4,45 @@
 
 > Status: **working, measured, and honest about what is not proven.**
 >
-> Two evidence-first passes on 2026-10-25. The first replaced guessing with
+> Three evidence-first passes. The first (2026-10-25) replaced guessing with
 > labelled workloads and fixed nine defects; four of five labelled shapes now
 > classify correctly (0/5 before). The second fixed twenty-eight more, all found
 > by comparing the daemon's numbers against the process tree at the same moment.
 >
-> **L1 now exists.** The design always specified a tier that answers *"what can
-> be released, how much would that return, and is that enough?"* — until
-> 2026-10-25 only the observation tier had been built, which is why the product
-> reported work without being able to do anything about it. It now names the
-> specific idle processes holding memory, their evidence, the total relief, and
-> the gap it does or does not cover. Detect and recommend only: nothing can
-> terminate.
+> **It can now act, through a separate binary.** The daemon itself still cannot
+> signal any process (SI-1, ST-1-gated). But `mpguard` — a separate,
+> owner-invoked helper (ADR-012/ADR-015) — can terminate processes that are
+> large, old, idle, and unprotected, and `mempilotd` invokes it automatically:
 >
-> Demonstrated on a real orphan rather than asserted: a process holding 905 MB
-> whose parent had exited, unmanaged by launchd, 0.01 s of CPU in 22 minutes.
-> `mempilot relief` names it, with five others, and says the total does not
-> cover the gap. All six figures match `/usr/bin/footprint` to the megabyte
+> - **Warn** → cache purge (via the optional root helper `mempilot-purger`),
+>   then `mpguard --orphans-only` (only processes whose parent is gone), plus
+>   kills for crash-looping apps.
+> - **Critical** → the full selection, orphans ranked first, plus kills for
+>   processes whose footprint spikes by ≥512 MB in one tick.
+>
+> Everything it does lands in the ledger: every candidate, every signal, every
+> byte of free memory before and after. Coding agents and their whole
+> subtrees, terminals (WezTerm included), listeners, VMs, and the owner's keep
+> list are never touched.
+>
+> **L1 exists.** It names the specific idle processes holding memory, their
+> evidence, the total relief, and the gap it does or does not cover —
+> demonstrated on a real orphan holding 905 MB, all six figures matching
+> `/usr/bin/footprint` to the megabyte
 > (`evidence/2026-10-26-l1-works-end-to-end.md`).
 >
 > Still unproven, and stated as such:
-> - **Critical pressure was reached twice**, at 22:59 on 2026-10-25 — this
->   README said otherwise until the ledger was counted
->   (`evidence/2026-10-26-what-mp-did-at-critical.md`). What the daemon did
->   there is the honest measure of v1: it emitted an advisory, trimmed its own
->   buffers and rotated its own log, while 7.7 GB sat in the compressor. L2
->   managed stop still has not executed against a live daemon; it is covered by
->   tests against real processes only.
-> - **The automatic Warn-triggered delivery is unproven end to end.** The probe
->   run happened at Normal pressure, where the daemon deliberately stays silent;
->   `mempilot relief` runs the identical computation with the gate removed.
+> - **The graduated kill path has not fired against real pressure.** Unit and
+>   race tests cover the wiring; the first live Warn/Critical will be the
+>   field test (`execution-records/2026-11-28-*.md`).
 > - **Thresholds are chosen, not fitted.** No false-positive corpus exists.
 > - **Long-run soak** (72 h) is still calendar-bound.
+> - **`mempilot-purger` is opt-in** — `purge` needs root; without the one-time
+>   `scripts/install-purger.sh` install, cache purge records `unavailable`.
 >
 > Evidence: [`evidence/`](evidence/FINAL-STATUS.md). Fix log:
-> [`evidence/2026-10-25-fix-log.md`](evidence/2026-10-25-fix-log.md). The
+> [`evidence/2026-10-25-fix-log.md`](evidence/2026-10-25-fix-log.md). Session
+> records: [`execution-records/`](execution-records/). The
 > specification set lives in [`docs/`](docs/README.md).
 
 ---
@@ -72,7 +76,11 @@ Measure memory pressure the way macOS defines it, forecast when it becomes dange
 
 ## What it will not do
 
-- Kill, pause, freeze or restart your applications
+- Signal, suspend or terminate a process from inside `mempilotd` — that
+  capability does not exist in the daemon (SI-1). Termination lives only in
+  the separate `mpguard` binary, which never touches protected processes.
+- Kill your coding agents, terminals, or anything on the keep list —
+  including their whole process subtrees
 - "Free RAM" to make a number look better
 - Hide macOS's out-of-memory dialog
 - Move another app's memory to SSD
@@ -83,6 +91,14 @@ Reasoning for each is in [`docs/00-product/goals-and-non-goals.md`](docs/00-prod
 ## Repository layout
 
 ```
+cmd/                     the four binaries
+  ├── mempilotd/         the daemon: sampling, estimator, forecast, policy, ledger
+  ├── mempilot/          the CLI: status, report, explain, relief, service
+  ├── mpguard/           owner-invoked termination helper (ADR-015)
+  └── mempilot-purger/   root helper for cache purge (opt-in)
+internal/                daemon internals: attribution, classify, executor,
+                         forecast, ledger, pipeline, policy, pressure, relief,
+                         replay, reporting, store, supervisor, verify, wire
 docs/                     the specification set (start at docs/README.md)
   ├── 00-product/         scope contract (read first), charter, goals, requirements, scenarios, roadmap
   ├── 01-research/        audits of the two reference projects, traceability
@@ -93,13 +109,38 @@ docs/                     the specification set (start at docs/README.md)
   ├── adr/                decision records tagged Proposed / Verified / Rejected
   ├── appendix/           glossary, FAQ, constants, JSON schemas
   └── spec-completion-checklist.md   what "spec done" means, and what remains
+schemas/                  JSON Schema contracts + fixtures + validator
+evidence/                 measured runs and incident records
+execution-records/        per-session work logs
+launchd/                  LaunchAgent/Daemon plist sources
+scripts/                  install-purger, gates (ST-1..ST-13), probes
+bench/ spike/ traces/     corpora and spike tooling
 .tmp/                     shallow clones of the reference repositories (not part of the product)
 ```
 
 
+## Run it
+
+```sh
+make build          # builds bin/mempilotd, bin/mempilot, bin/mpguard, bin/mempilot-purger
+make ci             # vet + test + race + gates + build
+make gates          # the ST-1..ST-13 safety gates alone
+```
+
+Daemon install is a user LaunchAgent (`mempilot service install`); the plist
+source is `launchd/plist.go`. Optional cache purge needs one sudo:
+`scripts/install-purger.sh`.
+
+Config lives at `~/.config/mempilot/config.json`; `autorelief` controls the
+kill tiers (`enabled`, `orphans_at_warn`, `anomalies`, `purge`, `keep`).
+
 ## Next step
 
-Long-run validation — 24h daemon run (G-P1, in progress), 72h soak (`qh9`), 7-day baseline (`2w1`), canary (`sbf`), pre-release replay (G-P6), and the owner freeze signature (G-FREEZE). Phase 0 spikes and ADR measurements are complete (G-P0 closed).
+First live fire of the graduated path at real Warn/Critical pressure, then the
+long-run validation queue — 24h daemon run (G-P1), 72h soak (`qh9`), 7-day
+baseline (`2w1`), canary (`sbf`), pre-release replay (G-P6), and the owner
+freeze signature (G-FREEZE). Phase 0 spikes and ADR measurements are complete
+(G-P0 closed).
 
 ## License
 
