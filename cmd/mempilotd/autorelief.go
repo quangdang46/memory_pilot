@@ -15,7 +15,10 @@ import (
 // autoReliefCooldown bounds how often the daemon may invoke mpguard. The
 // recommendation path already dedups and rate-limits, but an escalating
 // pressure episode can emit again minutes later — and every run signals real
-// processes, so it gets its own floor.
+// processes, so it gets its own floor. Warn-tier (orphans only) and
+// Critical-tier (full selection) keep separate floors: an early run must not
+// delay the escalation, and a Critical run must not re-fire the moment Warn
+// would have.
 const autoReliefCooldown = 10 * time.Minute
 
 // mpguardReport mirrors cmd/mpguard's --json contract. The daemon cannot see
@@ -86,51 +89,79 @@ func findMPGuard() string {
 // still never signals a foreign process itself — mpguard is a different
 // binary with its own protection lists, invoked as a child process.
 //
+// Two tiers, graduated by kernel level:
+//
+//   - Warn: --orphans-only. Only processes whose parent is gone qualify —
+//     the unambiguous tier. Abandoned workloads are what actually hold the
+//     memory this product exists to free, and acting at Warn is what
+//     *prevents* the Critical dialog instead of arriving after it. The
+//     2026-11-07 incident that moved the bar up to Critical killed
+//     parented processes at Warn; orphans-only is the narrower claim that
+//     incident does not falsify.
+//   - Critical: the full selection, orphans ranked first then parented.
+//
 // Every invocation is recorded: what ran, what it selected, what it
 // signalled, and how much free memory moved. An autonomous kill that leaves
 // no trace is indistinguishable from a bug, which is exactly the failure the
 // ledger exists to prevent.
 func (h *daemonHandler) autoRelief(level model.PressureLevel) {
-	// Only Critical authorises a kill. Warn still gets the recommendation and
-	// the notification — the owner can act on those — but an autonomous
-	// SIGTERM is reserved for the level where doing nothing risks the OOM
-	// dialog the product exists to prevent. Measured 2026-11-07: the first
-	// live fire happened at Warn and took down processes the owner wanted
-	// kept; the bar moved up the same day.
-	if level < model.LevelCritical || !h.autoReliefEnabled {
+	if level < model.LevelWarn || !h.autoReliefEnabled {
 		return
 	}
+	orphansOnly := level == model.LevelWarn
+	if orphansOnly && !h.autoReliefOrphansAtWarn {
+		return
+	}
+
 	h.mu.Lock()
-	if !h.lastAutoReliefAt.IsZero() && time.Since(h.lastAutoReliefAt) < autoReliefCooldown {
+	last := h.lastAutoReliefAt
+	if orphansOnly {
+		last = h.lastOrphanReliefAt
+	}
+	if !last.IsZero() && time.Since(last) < autoReliefCooldown {
 		h.mu.Unlock()
 		return
 	}
-	h.lastAutoReliefAt = time.Now()
+	if orphansOnly {
+		h.lastOrphanReliefAt = time.Now()
+	} else {
+		h.lastAutoReliefAt = time.Now()
+	}
 	h.mu.Unlock()
 
 	freeBefore := h.freeMB()
 	mp := findMPGuard()
 	if mp == "" {
 		_ = h.lg.Append(map[string]any{"kind": "auto_relief", "at": time.Now(),
-			"kernel_level": int(level), "result": "mpguard_not_found",
-			"keep": h.autoReliefKeep, "free_mb_before": freeBefore})
+			"kernel_level": int(level), "orphans_only": orphansOnly,
+			"result": "mpguard_not_found",
+			"keep":   h.autoReliefKeep, "free_mb_before": freeBefore})
 		return
 	}
-	go h.runMPGuard(mp, level, freeBefore)
+	go h.runMPGuard(mp, level, orphansOnly, freeBefore)
+}
+
+// mpguardArgs builds the helper invocation. Extracted so the flag contract —
+// especially --orphans-only reaching the binary — is testable without exec.
+func mpguardArgs(keep []string, orphansOnly bool) []string {
+	args := []string{"--yes", "--json", "--escalate-after", "5s"}
+	if orphansOnly {
+		args = append(args, "--orphans-only")
+	}
+	if len(keep) > 0 {
+		args = append(args, "--keep", strings.Join(keep, ","))
+	}
+	return args
 }
 
 // runMPGuard executes mpguard --json and writes the outcome to the ledger.
 // It runs in a goroutine: the helper takes seconds (scan + grace period) and
 // the system tick must not stall behind it.
-func (h *daemonHandler) runMPGuard(mp string, level model.PressureLevel, freeBefore float64) {
+func (h *daemonHandler) runMPGuard(mp string, level model.PressureLevel, orphansOnly bool, freeBefore float64) {
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
-	args := []string{"--yes", "--json", "--escalate-after", "5s"}
-	if len(h.autoReliefKeep) > 0 {
-		args = append(args, "--keep", strings.Join(h.autoReliefKeep, ","))
-	}
-	cmd := exec.CommandContext(ctx, mp, args...)
+	cmd := exec.CommandContext(ctx, mp, mpguardArgs(h.autoReliefKeep, orphansOnly)...)
 	out, err := cmd.Output()
 	dur := time.Since(started)
 
@@ -141,6 +172,7 @@ func (h *daemonHandler) runMPGuard(mp string, level model.PressureLevel, freeBef
 	freeAfter := h.freeMB()
 	rec := map[string]any{
 		"kind": "auto_relief", "at": started, "kernel_level": int(level),
+		"orphans_only": orphansOnly, "tier": tierName(orphansOnly),
 		"mpguard": mp, "duration_ms": dur.Milliseconds(),
 		"keep":           h.autoReliefKeep,
 		"free_mb_before": freeBefore, "free_mb_after": freeAfter,
@@ -186,6 +218,13 @@ func (h *daemonHandler) runMPGuard(mp string, level model.PressureLevel, freeBef
 		rec["note"] = rep.Note
 	}
 	_ = h.lg.Append(rec)
+}
+
+func tierName(orphansOnly bool) string {
+	if orphansOnly {
+		return "orphans"
+	}
+	return "full"
 }
 
 // freeMB is the current free-memory reading in MB, for the before/after

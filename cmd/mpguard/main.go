@@ -60,6 +60,8 @@ func main() {
 	maxN := flag.Int("max", 10, "stop after this many processes")
 	keep := flag.String("keep", "", "comma-separated names or exe-path substrings to never touch; 'port:N' protects the process listening on TCP port N and its children")
 	jsonOut := flag.Bool("json", false, "emit a machine-readable report on stdout instead of text")
+	orphansOnly := flag.Bool("orphans-only", false,
+		"only consider processes whose parent is gone — the unambiguous tier, used for early relief")
 	escalateAfter := flag.Duration("escalate-after", 0,
 		"wait this long after SIGTERM, then SIGKILL survivors (0 = never escalate)")
 	flag.Parse()
@@ -111,8 +113,15 @@ func main() {
 		fatal("cannot enumerate listening sockets: %v", err)
 	}
 	protectedPids := keepProtectedPids(snap, extraKeep, keepPorts, listeners)
+	// A coding agent's children are its work: the node/python/lsp processes it
+	// spawned are doing the job the agent exists for. Name-matching alone
+	// leaves them exposed — measured live, a Devin session's helpers looked
+	// exactly like abandoned node processes.
+	for pid := range agentProtectedPids(snap) {
+		protectedPids[pid] = true
+	}
 
-	cands := selectVictims(snap, int64(*minMB)<<20, extraKeep)
+	cands := selectVictimsMode(snap, int64(*minMB)<<20, extraKeep, *orphansOnly)
 	if len(protectedPids) > 0 {
 		kept := cands[:0]
 		for _, c := range cands {
@@ -293,6 +302,10 @@ type victim struct {
 //  4. never something young — it has not demonstrated what it is for;
 //  5. only then rank by size, biggest first.
 func selectVictims(snap model.ProcessSnapshot, minFootprint int64, extraKeep map[string]bool) []victim {
+	return selectVictimsMode(snap, minFootprint, extraKeep, false)
+}
+
+func selectVictimsMode(snap model.ProcessSnapshot, minFootprint int64, extraKeep map[string]bool, orphansOnly bool) []victim {
 	// A live parent means the process may still be doing someone's work.
 	// Measured in a dry run: the two largest candidates (a 1.9 GB tsx server
 	// 73 h old, a 1.3 GB Docker backend 73 h old) had live parents that were
@@ -358,6 +371,9 @@ func selectVictims(snap model.ProcessSnapshot, minFootprint int64, extraKeep map
 			idle: idle, age: time.Duration(age) * time.Second, cpuTotal: cpu,
 		}
 		if ppid := p.Identity.Ppid; ppid > 1 && live[ppid] {
+			if orphansOnly {
+				continue
+			}
 			parented = append(parented, v)
 			continue
 		}
@@ -366,6 +382,72 @@ func selectVictims(snap model.ProcessSnapshot, minFootprint int64, extraKeep map
 	sort.Slice(orphans, func(i, j int) bool { return orphans[i].footprint > orphans[j].footprint })
 	sort.Slice(parented, func(i, j int) bool { return parented[i].footprint > parented[j].footprint })
 	return append(orphans, parented...)
+}
+
+// agentProtectedPids returns the pids inside every coding agent's subtree:
+// the agent process itself plus all its descendants. The agent's own name is
+// already excluded by isProtectedProcess; this covers the helpers it spawned,
+// which carry generic names (node, python, rust-analyzer) and would otherwise
+// pass every check.
+func agentProtectedPids(snap model.ProcessSnapshot) map[int32]bool {
+	roots := map[int32]bool{}
+	for _, p := range snap.Processes {
+		name := p.Identity.Name
+		if name == "" {
+			name = baseName(p.Identity.Executable)
+		}
+		if isAgentProcess(name, p.Identity.Executable) {
+			roots[p.Identity.Pid] = true
+		}
+	}
+	return subtreeClosure(snap, roots)
+}
+
+// isAgentProcess reports whether a process is a coding agent by name or by
+// any executable path segment — the same matching protectedKey applies, but
+// restricted to the agent list so desktop processes do not claim whole
+// terminal subtrees (every shell descends from wezterm-gui).
+func isAgentProcess(name, exe string) bool {
+	if agentKey(name) {
+		return true
+	}
+	for _, seg := range strings.Split(strings.ToLower(exe), "/") {
+		if agentKey(seg) {
+			return true
+		}
+	}
+	return false
+}
+
+func agentKey(s string) bool {
+	s = strings.ToLower(strings.TrimSuffix(s, ".exe"))
+	return s != "" && protectedAgentNames[s]
+}
+
+// subtreeClosure expands a root pid set to include every descendant.
+func subtreeClosure(snap model.ProcessSnapshot, roots map[int32]bool) map[int32]bool {
+	if len(roots) == 0 {
+		return roots
+	}
+	children := map[int32][]int32{}
+	for _, p := range snap.Processes {
+		children[p.Identity.Ppid] = append(children[p.Identity.Ppid], p.Identity.Pid)
+	}
+	queue := make([]int32, 0, len(roots))
+	for pid := range roots {
+		queue = append(queue, pid)
+	}
+	for len(queue) > 0 {
+		pid := queue[0]
+		queue = queue[1:]
+		for _, ch := range children[pid] {
+			if !roots[ch] {
+				roots[ch] = true
+				queue = append(queue, ch)
+			}
+		}
+	}
+	return roots
 }
 
 // idleFrom approximates how long the process has been idle from its lifetime
@@ -420,6 +502,11 @@ var protectedAgentNames = map[string]bool{
 	"aider": true, "goose": true, "amp": true, "gemini": true, "copilot": true,
 	"continue": true, "zcode-cli": true, "codeium": true, "windsurf": true,
 	"plandex": true, "crush": true,
+	// Measured live 2026-11-28: this machine runs Devin CLI and Factory's
+	// droid agents. Neither was on the list, and a dry run selected a live
+	// Devin session (1.3 GB) and two droid processes (~5.5 GB) as killable —
+	// the exact work this tool exists to protect.
+	"devin": true, "droid": true,
 }
 
 // protectedSystemPrefixes are directories macOS installs into. Anything running

@@ -128,6 +128,58 @@ func TestUnknownCpuIsNotEvidenceOfIdleness(t *testing.T) {
 	}
 }
 
+// Measured live 2026-11-28: a dry run selected this machine's Devin session
+// (1.3 GB) and two droid agents (~5.5 GB) as killable. Neither name was on
+// the agent list — the tool would have killed the work it exists to protect.
+func TestDevinAndDroidAgentsAreProtected(t *testing.T) {
+	snap := snapOf(
+		proc(46729, 1, "devin", "/Users/x/.local/share/devin/cli/_versions/3000.15.14/bin/devin", 1271, 41126, 5),
+		proc(4816, 1, "droid", "/Users/x/.local/bin/droid", 3042, 27199, 5),
+	)
+	if got := selectVictims(snap, 256<<20, nil); len(got) != 0 {
+		t.Fatalf("selected a coding agent: %+v", got[0])
+	}
+}
+
+// An agent's children carry generic names — node, python, an LSP — and pass
+// every per-process check. The subtree, not just the root, is the work.
+func TestAgentSubtreeIsProtected(t *testing.T) {
+	snap := snapOf(
+		proc(800, 1, "devin", "/Users/x/.local/bin/devin", 500, 90000, 5),
+		proc(801, 800, "node", "/usr/local/bin/node", 900, 90000, 1),         // child
+		proc(802, 801, "rust-analyzer", "/opt/rust-analyzer", 800, 90000, 1), // grandchild
+		proc(803, 1, "node", "/usr/local/bin/node", 1909, 264000, 24),        // unrelated orphan
+	)
+	protected := agentProtectedPids(snap)
+	for _, pid := range []int32{800, 801, 802} {
+		if !protected[pid] {
+			t.Fatalf("agent subtree pid %d not protected", pid)
+		}
+	}
+	if protected[803] {
+		t.Fatal("unrelated process swept into agent subtree")
+	}
+}
+
+// --orphans-only is the Warn-tier contract: a live parent means the process
+// may still be doing someone's work, so it must not be selected at all —
+// not even ranked below the true orphans.
+func TestOrphansOnlySkipsParented(t *testing.T) {
+	snap := snapOf(
+		proc(300, 1, "node", "/opt/bin/node", 1909, 264000, 24),   // orphan
+		proc(301, 302, "node", "/opt/bin/node", 1000, 264000, 24), // parented
+		proc(302, 1, "node", "/opt/bin/node", 100, 264000, 24),    // the parent
+	)
+	got := selectVictimsMode(snap, 256<<20, nil, true)
+	if len(got) != 1 || got[0].pid != 300 {
+		t.Fatalf("orphans-only selected wrong set: %+v", got)
+	}
+	// And the default mode still offers the parented candidate after orphans.
+	if all := selectVictims(snap, 256<<20, nil); len(all) != 2 {
+		t.Fatalf("default mode lost the parented tier: %+v", all)
+	}
+}
+
 // The idle estimate can never exceed the process's own lifetime.
 func TestIdleNeverExceedsLifetime(t *testing.T) {
 	for _, c := range []struct{ cpu, age float64 }{

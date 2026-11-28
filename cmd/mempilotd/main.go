@@ -153,13 +153,15 @@ func run(dataRoot, cfgPath string) error {
 		lg, eng, ex, ver)
 
 	autoReliefEnabled := cfg.AutoRelief == nil || cfg.AutoRelief.Enabled == nil || *cfg.AutoRelief.Enabled
+	autoReliefOrphansAtWarn := cfg.AutoRelief == nil || cfg.AutoRelief.OrphansAtWarn == nil || *cfg.AutoRelief.OrphansAtWarn
 	var autoReliefKeep []string
 	if cfg.AutoRelief != nil {
 		autoReliefKeep = cfg.AutoRelief.Keep
 	}
 	handler := &daemonHandler{lg: lg, mon: mon, dataRoot: cfg.DataRoot, mode: cfg.Mode,
 		pipe: pipe, registry: reg, plat: plat, startedAt: time.Now(),
-		autoReliefEnabled: autoReliefEnabled, autoReliefKeep: autoReliefKeep}
+		autoReliefEnabled: autoReliefEnabled, autoReliefKeep: autoReliefKeep,
+		autoReliefOrphansAtWarn: autoReliefOrphansAtWarn}
 
 	// supervisor main loop: two-cadence collection, quality-stamped, into ledger
 	go mon.Run(ctx, lg.SizeBytes)
@@ -312,6 +314,10 @@ func (h *daemonHandler) runPipeline(est *pressure.Estimator, fc *forecast.Foreca
 		forecast.ToModel(fo, s.At), verdicts)
 	h.recordVerdicts(s, verdicts, results)
 	h.recommendRelief(s, st.Score)
+	// Auto-relief is driven by the pressure level and its own cooldown, not
+	// by whether a recommendation was emitted this tick — a deduped or empty
+	// recommendation must not silence a kill the machine still needs.
+	h.autoRelief(s.KernelLevel)
 }
 
 // recommendRelief runs L1 when the machine is actually under pressure.
@@ -391,11 +397,6 @@ func (h *daemonHandler) emitReliefIfChanged(at time.Time, text string, reliefMB,
 	if !deliverRelief(level) {
 		return
 	}
-	// Automatically release memory if possible (ADR-015, separate binary).
-	// Every invocation and its outcome is written to the ledger as
-	// auto_relief — an autonomous kill with no record is indistinguishable
-	// from a bug.
-	h.autoRelief(level)
 	go func(body string) {
 		ok, reason := notifyUser("Memory Pilot — memory pressure", body)
 		_ = h.lg.Append(map[string]any{"kind": "advisory_notification",
@@ -793,6 +794,8 @@ type daemonHandler struct {
 	lastAutoReliefAt               time.Time
 	autoReliefEnabled              bool
 	autoReliefKeep                 []string
+	autoReliefOrphansAtWarn        bool
+	lastOrphanReliefAt             time.Time
 	windowStart                    time.Time
 	lastSample                     model.SystemSample
 	lastForecast                   model.Forecast

@@ -63,6 +63,32 @@ func TestMPGuardReportParsesDaemonContract(t *testing.T) {
 	}
 }
 
+// The Warn tier must reach the binary as --orphans-only; a flag dropped in
+// transit silently widens an early kill to the full selection.
+func TestMPGuardArgsOrphansOnly(t *testing.T) {
+	got := mpguardArgs([]string{"metatrader", "port:20128"}, true)
+	if !contains(got, "--orphans-only") {
+		t.Fatalf("orphans tier missing --orphans-only: %v", got)
+	}
+	if !contains(got, "--keep") || !contains(got, "metatrader,port:20128") {
+		t.Fatalf("keep list lost: %v", got)
+	}
+	for _, a := range mpguardArgs(nil, false) {
+		if a == "--orphans-only" {
+			t.Fatalf("critical tier must not pass --orphans-only: %v", got)
+		}
+	}
+}
+
+func contains(xs []string, want string) bool {
+	for _, x := range xs {
+		if x == want {
+			return true
+		}
+	}
+	return false
+}
+
 // findMPGuard must return "" rather than a guess when nothing exists — a
 // wrong path recorded as mpguard_not_found is honest; exec'ing a stale path
 // is not.

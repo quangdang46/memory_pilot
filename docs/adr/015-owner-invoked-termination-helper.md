@@ -109,6 +109,36 @@ which sessions matter.
   are never terminated). Nothing in this decision makes `mempilotd` acquire
   signalling capability.
 
+## Amendment — 2026-11-28: graduated auto-relief and agent subtrees
+
+Live evidence changed two things the original text assumed:
+
+1. **`mpguard` was never found by the daemon.** Ledger rows on 2026-11-23
+   record `auto_relief … "result":"mpguard_not_found"` at real Critical
+   pressure — the helper had not been built into `bin/` yet. `make build`
+   now produces all three binaries side by side, which is the layout the
+   executable-dir candidate already searches.
+2. **The agent list was incomplete for this machine.** A dry run selected a
+   live Devin session and two droid agents (~7 GB combined) as killable —
+   `devin` and `droid` were missing from `protectedAgentNames`, and an
+   agent's children (node, python, LSP helpers) carry generic names that no
+   list can match. Both names were added, and `mpguard` now protects the
+   whole subtree of every coding-agent process, not just the root.
+
+The daemon invocation is now graduated:
+
+- **Warn** → `mpguard --orphans-only`: only processes whose parent is gone.
+  This is the tier that *prevents* the Critical dialog rather than arriving
+  after it. The 2026-11-07 incident that moved the bar to Critical killed
+  parented processes; orphans-only is the narrower claim that incident does
+  not falsify. Config: `autorelief.orphans_at_warn` (default on).
+- **Critical** → the full selection, orphans ranked first.
+
+Auto-relief is driven by kernel level and its own per-tier cooldown, not by
+recommendation dedup — a suppressed or empty recommendation no longer
+silences a kill the machine still needs. Every run still lands in the ledger
+as `auto_relief` with `tier`, `victims`, `killed`, and the free-memory delta.
+
 ## Revisit triggers
 
 - `mpguard` ever terminates a process the owner did not expect, in a way the

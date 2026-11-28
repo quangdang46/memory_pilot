@@ -44,6 +44,10 @@ type Config struct {
 type AutoRelief struct {
 	Enabled *bool    `json:"enabled"` // nil = enabled
 	Keep    []string `json:"keep"`
+	// OrphansAtWarn lets the daemon invoke mpguard --orphans-only at Warn
+	// pressure, before Critical. nil = enabled. The orphans tier only touches
+	// processes whose parent is gone.
+	OrphansAtWarn *bool `json:"orphans_at_warn"`
 }
 
 func DefaultConfig(dataRoot string) Config {
