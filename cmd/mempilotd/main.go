@@ -808,6 +808,7 @@ type daemonHandler struct {
 	prevProcPids                   map[int32]bool
 	prevProcFp                     map[int32]uint64
 	spawnTimes                     map[string][]time.Time
+	anomalySeen                    map[string]time.Time
 	windowStart                    time.Time
 	lastSample                     model.SystemSample
 	lastForecast                   model.Forecast

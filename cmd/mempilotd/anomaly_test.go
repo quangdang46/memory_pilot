@@ -29,7 +29,9 @@ func TestCrashLoopDetection(t *testing.T) {
 	base := time.Unix(1793000000, 0)
 	exe := "/Applications/BadApp.app/Contents/MacOS/BadApp"
 
-	// Five sequential pids for the same exe across ticks.
+	// First snapshot is the daemon-start baseline: pre-existing pids are not
+	// spawns. Seed it empty, then five sequential pids for the same exe.
+	h.noteProcPids(asnap(base.Add(-15*time.Second)))
 	for i := int32(0); i < 5; i++ {
 		pid := 1000 + i
 		h.noteProcPids(asnap(base.Add(time.Duration(i)*15*time.Second),
@@ -46,11 +48,35 @@ func TestCrashLoopDetection(t *testing.T) {
 	}
 }
 
+// An exe with many live instances is a service with normal churn (Chrome's
+// renderer pool, a fleet of node helpers), not a crash-restart loop — the
+// spawn count alone must not flag it.
+func TestCrashLoopMultiInstanceIsQuiet(t *testing.T) {
+	h := &daemonHandler{}
+	base := time.Unix(1793000000, 0)
+	exe := "/Applications/Busy.app/Contents/MacOS/Busy"
+	h.noteProcPids(asnap(base.Add(-15 * time.Second)))
+	// Five spawns across ticks, but four instances alive at once.
+	for i := int32(0); i < 5; i++ {
+		h.noteProcPids(asnap(base.Add(time.Duration(i)*15*time.Second),
+			aproc(5000+i, 1, "Busy", exe, 200, base)))
+	}
+	live := asnap(base.Add(75*time.Second),
+		aproc(5001, 1, "Busy", exe, 200, base),
+		aproc(5002, 1, "Busy", exe, 200, base),
+		aproc(5003, 1, "Busy", exe, 200, base),
+		aproc(5004, 1, "Busy", exe, 200, base))
+	if cands := h.crashLoopCandidates(live); len(cands) != 0 {
+		t.Fatalf("multi-instance service flagged as crash loop: %+v", cands)
+	}
+}
+
 // A single respawn is a retry, not a loop — the count must reach the floor.
 func TestCrashLoopBelowFloorIsQuiet(t *testing.T) {
 	h := &daemonHandler{}
 	base := time.Unix(1793000000, 0)
 	exe := "/opt/bin/flaky"
+	h.noteProcPids(asnap(base.Add(-15 * time.Second)))
 	for i := int32(0); i < crashLoopMinSpawns-1; i++ {
 		h.noteProcPids(asnap(base.Add(time.Duration(i)*15*time.Second),
 			aproc(2000+i, 1, "flaky", exe, 200, base)))
@@ -97,6 +123,7 @@ func TestSpawnHistoryExpires(t *testing.T) {
 	h := &daemonHandler{}
 	base := time.Unix(1793000000, 0)
 	exe := "/opt/bin/old-loop"
+	h.noteProcPids(asnap(base.Add(-15 * time.Second)))
 	for i := int32(0); i < 6; i++ {
 		h.noteProcPids(asnap(base.Add(time.Duration(i)*15*time.Second),
 			aproc(4000+i, 1, "old-loop", exe, 200, base)))
