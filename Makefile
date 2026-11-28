@@ -1,6 +1,7 @@
 BINARY := mempilotd
 CLI := mempilot
 GUARD := mpguard
+PURGER := mempilot-purger
 
 .PHONY: build test vet gates ci clean
 
@@ -8,6 +9,7 @@ build:
 	CGO_ENABLED=0 go build -o bin/$(BINARY) ./cmd/$(BINARY)
 	CGO_ENABLED=0 go build -o bin/$(CLI) ./cmd/$(CLI)
 	CGO_ENABLED=0 go build -o bin/$(GUARD) ./cmd/$(GUARD)
+	CGO_ENABLED=0 go build -o bin/$(PURGER) ./cmd/$(PURGER)
 
 test:
 	CGO_ENABLED=0 go test ./...

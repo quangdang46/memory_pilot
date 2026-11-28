@@ -215,12 +215,4 @@ type StateFile struct {
 	ConfigHash string `json:"config_hash"`
 }
 
-// canonical re-marshals through generic maps so key order differences between
-// hand-written fixtures and struct field order do not create false failures.
-func Canonical(b []byte) ([]byte, error) {
-	var v any
-	if err := json.Unmarshal(b, &v); err != nil {
-		return nil, err
-	}
-	return json.Marshal(v)
-}
+

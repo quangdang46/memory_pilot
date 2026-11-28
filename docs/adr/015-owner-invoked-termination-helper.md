@@ -139,6 +139,30 @@ recommendation dedup — a suppressed or empty recommendation no longer
 silences a kill the machine still needs. Every run still lands in the ledger
 as `auto_relief` with `tier`, `victims`, `killed`, and the free-memory delta.
 
+### Amendment 2 — 2026-11-28 (same day): anomalies and cache purge
+
+Owner direction: handle crashing/spiking apps and clean caches
+autonomously, WezTerm and coding agents untouchable.
+
+- **`mpguard --pid`**: explicit-target mode. The daemon names pids it has
+  judged; size/idle/age floors do not apply, but *every* identity
+  protection does — unidentifiable exe, protected names, agent subtrees,
+  listeners, keep lists. A caller's judgement never outranks the lists.
+- **Anomaly detection** (`mempilotd`, `autorelief.anomalies`, default on):
+  - *crash_loop*: ≥5 respawns of the same exe inside 10 min, instances
+    ≥32 MB → kill at Warn+.
+  - *memory_spike*: ≥512 MB footprint jump in one 15 s tick, total ≥1 GB →
+    kill at Critical only (the process is working; Warn is too early).
+  - Every detection is an `anomaly` ledger row; kills reuse the
+    `auto_relief` record with `trigger` set.
+- **`mempilot-purger`**: a root LaunchDaemon that runs `/usr/sbin/purge`
+  on request over `/var/tmp/mempilot-purger.sock`. It is the only relief
+  that frees RAM without killing anything. `mempilotd` asks at Warn+
+  (`autorelief.purge`, default on, 15 min cooldown) and records
+  `cache_purge` with the free-memory delta. Install is a one-time sudo:
+  `scripts/install-purger.sh`. The socket protocol is one word — there is
+  no command channel to abuse.
+
 ## Revisit triggers
 
 - `mpguard` ever terminates a process the owner did not expect, in a way the

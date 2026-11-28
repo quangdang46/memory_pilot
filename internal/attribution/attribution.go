@@ -765,14 +765,6 @@ func (a *Attributor) seriesForLocked(anchor string) SeriesStats {
 	return st
 }
 
-// sampleIntervalS is the observed spacing between process snapshots.
-func (a *Attributor) sampleIntervalS() float64 {
-	if a.sampleDT <= 0 {
-		return 0
-	}
-	return a.sampleDT
-}
-
 // growthNoiseBytes is the least increase that counts as "still growing" for
 // the plateau clock. Below it, page-level jitter would keep resetting a group
 // that is, for every practical purpose, flat.
@@ -1218,16 +1210,6 @@ func fitSlope(pts []trendPoint) (float64, bool) {
 	const minR2 = 0.5
 
 	return slope, slope >= minSlopeBps && r2 >= minR2
-}
-
-// ensureHistory returns the group's long-horizon record, creating it if needed.
-func (a *Attributor) ensureHistory(at time.Time, gid string) *history {
-	h := a.history[gid]
-	if h == nil {
-		h = &history{firstSeen: at}
-		a.history[gid] = h
-	}
-	return h
 }
 
 // footprintAt is the memory this process actually holds.

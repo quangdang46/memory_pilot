@@ -108,6 +108,12 @@ func (h *daemonHandler) autoRelief(level model.PressureLevel) {
 	if level < model.LevelWarn || !h.autoReliefEnabled {
 		return
 	}
+	// Cache purge runs first and regardless of tier: it is the only relief
+	// that frees memory without killing anything, so it is tried before any
+	// termination is even considered.
+	if h.autoReliefPurge {
+		h.tryCachePurge(level, time.Now())
+	}
 	orphansOnly := level == model.LevelWarn
 	if orphansOnly && !h.autoReliefOrphansAtWarn {
 		return
@@ -138,7 +144,7 @@ func (h *daemonHandler) autoRelief(level model.PressureLevel) {
 			"keep":   h.autoReliefKeep, "free_mb_before": freeBefore})
 		return
 	}
-	go h.runMPGuard(mp, level, orphansOnly, freeBefore)
+	go h.runMPGuard(mp, level, orphansOnly, freeBefore, nil, "pressure")
 }
 
 // mpguardArgs builds the helper invocation. Extracted so the flag contract —
@@ -156,12 +162,15 @@ func mpguardArgs(keep []string, orphansOnly bool) []string {
 
 // runMPGuard executes mpguard --json and writes the outcome to the ledger.
 // It runs in a goroutine: the helper takes seconds (scan + grace period) and
-// the system tick must not stall behind it.
-func (h *daemonHandler) runMPGuard(mp string, level model.PressureLevel, orphansOnly bool, freeBefore float64) {
+// the system tick must not stall behind it. extraArgs carries anomaly-mode
+// flags (e.g. --pid); trigger names what asked for the run in the ledger.
+func (h *daemonHandler) runMPGuard(mp string, level model.PressureLevel, orphansOnly bool, freeBefore float64, extraArgs []string, trigger string) {
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, mp, mpguardArgs(h.autoReliefKeep, orphansOnly)...)
+	args := mpguardArgs(h.autoReliefKeep, orphansOnly)
+	args = append(args, extraArgs...)
+	cmd := exec.CommandContext(ctx, mp, args...)
 	out, err := cmd.Output()
 	dur := time.Since(started)
 
@@ -172,6 +181,7 @@ func (h *daemonHandler) runMPGuard(mp string, level model.PressureLevel, orphans
 	freeAfter := h.freeMB()
 	rec := map[string]any{
 		"kind": "auto_relief", "at": started, "kernel_level": int(level),
+		"trigger":      trigger,
 		"orphans_only": orphansOnly, "tier": tierName(orphansOnly),
 		"mpguard": mp, "duration_ms": dur.Milliseconds(),
 		"keep":           h.autoReliefKeep,

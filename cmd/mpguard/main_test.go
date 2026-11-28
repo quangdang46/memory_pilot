@@ -180,6 +180,32 @@ func TestOrphansOnlySkipsParented(t *testing.T) {
 	}
 }
 
+// --pid is the daemon's anomaly channel: explicit targets skip the
+// size/idle/age floors but never the identity protections. A pid that is
+// protected, unidentifiable, or gone must silently not qualify.
+func TestExplicitPidMode(t *testing.T) {
+	snap := snapOf(
+		proc(600, 1, "BadApp", "/Applications/BadApp.app/Contents/MacOS/BadApp", 50, 60, 1), // young + small: floors would reject
+		proc(601, 1, "devin", "/Users/x/.local/bin/devin", 900, 90000, 1),                   // protected agent
+		proc(602, 1, "node", "/usr/local/bin/node", 900, 90000, 1),                          // normal orphan
+	)
+	got := explicitVictims(snap, map[int32]bool{600: true, 601: true, 602: true, 999: true}, nil)
+	if len(got) != 2 {
+		t.Fatalf("explicit mode selected wrong set: %+v", got)
+	}
+	if got[0].pid != 602 && got[1].pid != 602 {
+		t.Fatalf("protected agent pid 601 became a victim: %+v", got)
+	}
+}
+
+// parsePidList drops garbage instead of failing the whole run.
+func TestParsePidList(t *testing.T) {
+	got := parsePidList("12, abc, 0, -3, 45,")
+	if len(got) != 2 || !got[12] || !got[45] {
+		t.Fatalf("parsePidList: %+v", got)
+	}
+}
+
 // The idle estimate can never exceed the process's own lifetime.
 func TestIdleNeverExceedsLifetime(t *testing.T) {
 	for _, c := range []struct{ cpu, age float64 }{

@@ -154,6 +154,8 @@ func run(dataRoot, cfgPath string) error {
 
 	autoReliefEnabled := cfg.AutoRelief == nil || cfg.AutoRelief.Enabled == nil || *cfg.AutoRelief.Enabled
 	autoReliefOrphansAtWarn := cfg.AutoRelief == nil || cfg.AutoRelief.OrphansAtWarn == nil || *cfg.AutoRelief.OrphansAtWarn
+	autoReliefAnomalies := cfg.AutoRelief == nil || cfg.AutoRelief.Anomalies == nil || *cfg.AutoRelief.Anomalies
+	autoReliefPurge := cfg.AutoRelief == nil || cfg.AutoRelief.Purge == nil || *cfg.AutoRelief.Purge
 	var autoReliefKeep []string
 	if cfg.AutoRelief != nil {
 		autoReliefKeep = cfg.AutoRelief.Keep
@@ -161,7 +163,9 @@ func run(dataRoot, cfgPath string) error {
 	handler := &daemonHandler{lg: lg, mon: mon, dataRoot: cfg.DataRoot, mode: cfg.Mode,
 		pipe: pipe, registry: reg, plat: plat, startedAt: time.Now(),
 		autoReliefEnabled: autoReliefEnabled, autoReliefKeep: autoReliefKeep,
-		autoReliefOrphansAtWarn: autoReliefOrphansAtWarn}
+		autoReliefOrphansAtWarn: autoReliefOrphansAtWarn,
+		autoReliefAnomalies:     autoReliefAnomalies,
+		autoReliefPurge:         autoReliefPurge}
 
 	// supervisor main loop: two-cadence collection, quality-stamped, into ledger
 	go mon.Run(ctx, lg.SizeBytes)
@@ -218,6 +222,7 @@ func run(dataRoot, cfgPath string) error {
 					handler.pipe.Attr.SetLaunchdJobs(nil, false)
 				}
 				handler.pipe.ObserveProcesses(snap, handler.lastSystem())
+				handler.detectAnomalies(snap)
 				// Reap owned workloads whose wrapper died without admit_exit
 				// (forced kill, crash). Reuses this snapshot rather than paying
 				// for a second full process scan on the faster system tick. A
@@ -795,7 +800,14 @@ type daemonHandler struct {
 	autoReliefEnabled              bool
 	autoReliefKeep                 []string
 	autoReliefOrphansAtWarn        bool
+	autoReliefAnomalies            bool
+	autoReliefPurge                bool
+	lastPurgeAt                    time.Time
 	lastOrphanReliefAt             time.Time
+	lastAnomalyKillAt              time.Time
+	prevProcPids                   map[int32]bool
+	prevProcFp                     map[int32]uint64
+	spawnTimes                     map[string][]time.Time
 	windowStart                    time.Time
 	lastSample                     model.SystemSample
 	lastForecast                   model.Forecast

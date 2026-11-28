@@ -62,6 +62,8 @@ func main() {
 	jsonOut := flag.Bool("json", false, "emit a machine-readable report on stdout instead of text")
 	orphansOnly := flag.Bool("orphans-only", false,
 		"only consider processes whose parent is gone — the unambiguous tier, used for early relief")
+	pidList := flag.String("pid", "",
+		"comma-separated pids to act on directly; size/idle/age floors do not apply, every identity protection still does")
 	escalateAfter := flag.Duration("escalate-after", 0,
 		"wait this long after SIGTERM, then SIGKILL survivors (0 = never escalate)")
 	flag.Parse()
@@ -121,7 +123,16 @@ func main() {
 		protectedPids[pid] = true
 	}
 
-	cands := selectVictimsMode(snap, int64(*minMB)<<20, extraKeep, *orphansOnly)
+	var cands []victim
+	if pids := parsePidList(*pidList); len(pids) > 0 {
+		// Explicit targets: the daemon names pids it has already judged
+		// (crash-loop, memory spike). The size/idle/age floors exist to find
+		// candidates in a crowd; an explicit pid was chosen deliberately, so
+		// only the identity protections below apply.
+		cands = explicitVictims(snap, pids, extraKeep)
+	} else {
+		cands = selectVictimsMode(snap, int64(*minMB)<<20, extraKeep, *orphansOnly)
+	}
 	if len(protectedPids) > 0 {
 		kept := cands[:0]
 		for _, c := range cands {
@@ -382,6 +393,59 @@ func selectVictimsMode(snap model.ProcessSnapshot, minFootprint int64, extraKeep
 	sort.Slice(orphans, func(i, j int) bool { return orphans[i].footprint > orphans[j].footprint })
 	sort.Slice(parented, func(i, j int) bool { return parented[i].footprint > parented[j].footprint })
 	return append(orphans, parented...)
+}
+
+// parsePidList reads a comma-separated pid list. Invalid entries are dropped
+// rather than failing the run: one bad token must not blind the tool to the
+// good ones.
+func parsePidList(s string) map[int32]bool {
+	out := map[int32]bool{}
+	for _, f := range strings.Split(s, ",") {
+		f = strings.TrimSpace(f)
+		if f == "" {
+			continue
+		}
+		if pid, err := strconv.Atoi(f); err == nil && pid > 1 {
+			out[int32(pid)] = true
+		}
+	}
+	return out
+}
+
+// explicitVictims resolves daemon-named pids against the snapshot. A pid that
+// is gone, unidentifiable, or itself protected never becomes a victim — the
+// caller's judgement does not outrank the protection lists (SI-4).
+func explicitVictims(snap model.ProcessSnapshot, pids map[int32]bool, extraKeep map[string]bool) []victim {
+	byPid := make(map[int32]model.ProcessSample, len(snap.Processes))
+	for _, p := range snap.Processes {
+		byPid[p.Identity.Pid] = p
+	}
+	var out []victim
+	for pid := range pids {
+		p, ok := byPid[pid]
+		if !ok {
+			continue
+		}
+		name := p.Identity.Name
+		if name == "" {
+			name = baseName(p.Identity.Executable)
+		}
+		exe := p.Identity.Executable
+		if !strings.Contains(exe, "/") {
+			continue // cannot be checked against the protection lists
+		}
+		if isProtectedProcess(name, exe, extraKeep) {
+			continue
+		}
+		age := snap.At.Sub(p.Identity.StartTime).Seconds()
+		cpu := p.CpuUserS + p.CpuSystemS
+		out = append(out, victim{
+			pid: pid, name: name, exe: exe, footprint: int64(p.FootprintBytes),
+			idle: idleFrom(cpu, age), age: time.Duration(age) * time.Second, cpuTotal: cpu,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].footprint > out[j].footprint })
+	return out
 }
 
 // agentProtectedPids returns the pids inside every coding agent's subtree:

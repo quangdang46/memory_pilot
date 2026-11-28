@@ -48,6 +48,13 @@ type AutoRelief struct {
 	// pressure, before Critical. nil = enabled. The orphans tier only touches
 	// processes whose parent is gone.
 	OrphansAtWarn *bool `json:"orphans_at_warn"`
+	// Anomalies enables crash-loop and memory-spike detection with
+	// mpguard --pid kills. nil = enabled.
+	Anomalies *bool `json:"anomalies"`
+	// Purge lets the daemon ask mempilot-purger (root helper) to reclaim
+	// disk caches at Warn+. nil = enabled; a missing helper is recorded,
+	// not an error.
+	Purge *bool `json:"purge"`
 }
 
 func DefaultConfig(dataRoot string) Config {
