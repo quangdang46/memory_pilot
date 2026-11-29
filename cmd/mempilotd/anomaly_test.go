@@ -31,7 +31,7 @@ func TestCrashLoopDetection(t *testing.T) {
 
 	// First snapshot is the daemon-start baseline: pre-existing pids are not
 	// spawns. Seed it empty, then five sequential pids for the same exe.
-	h.noteProcPids(asnap(base.Add(-15*time.Second)))
+	h.noteProcPids(asnap(base.Add(-15 * time.Second)))
 	for i := int32(0); i < 5; i++ {
 		pid := 1000 + i
 		h.noteProcPids(asnap(base.Add(time.Duration(i)*15*time.Second),

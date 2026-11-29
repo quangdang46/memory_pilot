@@ -214,5 +214,3 @@ type StateFile struct {
 	} `json:"ledger"`
 	ConfigHash string `json:"config_hash"`
 }
-
-

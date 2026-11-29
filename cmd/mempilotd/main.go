@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -947,11 +948,17 @@ func (h *daemonHandler) Handle(ctx context.Context, req ipc.Request) (ipc.Respon
 		return ipc.Response{V: ipc.ProtocolVersion, OK: true, Data: raw}, nil
 	case "doctor":
 		probs := launchd.Doctor(h.dataRoot)
-		if _, err := os.Stat(h.dataRoot + "/ledger.0001.jsonl"); err != nil {
-			// The old code called st.Name() on a nil FileInfo, which panics
-			// inside the IPC goroutine whenever the ledger was missing — the
-			// diagnosis failed exactly when it was needed.
-			probs = append(probs, "ledger missing/unwritable: "+err.Error())
+		// Ledger segments rotate (ledger.NNNN.jsonl), so stat-ing a fixed
+		// name reports a healthy daemon as broken. Check the live handle for
+		// write health and the directory for any ledger segment at all.
+		if matches, _ := filepath.Glob(filepath.Join(h.dataRoot, "ledger.*.jsonl")); len(matches) == 0 {
+			probs = append(probs, "no ledger files in data root")
+		}
+		if ok, lastErr, _ := h.lg.Health(); !ok {
+			if lastErr == "" {
+				lastErr = "ledger closed"
+			}
+			probs = append(probs, "ledger unhealthy: "+lastErr)
 		}
 		raw, _ := json.Marshal(probs)
 		return ipc.Response{V: ipc.ProtocolVersion, OK: true, Data: raw}, nil
