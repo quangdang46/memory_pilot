@@ -5,12 +5,22 @@ package selfmonitor
 
 import (
 	"context"
+	"fmt"
 	"runtime"
 	"sync/atomic"
 	"time"
 
 	"memory_pilot/internal/clock"
 	"memory_pilot/internal/config"
+)
+
+const (
+	// hardRSSMB is the SI-7 self-protective hard limit on the daemon's own
+	// RSS (failure-recovery §2 step 5, ErrOverBudget's 400MB).
+	hardRSSMB = 400
+	// overBudgetChecks is the consecutive-breach count before the supervisor
+	// exits 10. A single spike must not flap the daemon.
+	overBudgetChecks = 3
 )
 
 type Budget struct {
@@ -35,6 +45,11 @@ type Monitor struct {
 	startCPU time.Time // wall for % calc
 	lastCPU  int64
 	healthy  atomic.Bool
+	// overBudget is the current-condition half of Healthy(): true while the
+	// last self-sample is over the hard RSS budget. overBudgetStreak counts
+	// consecutive over-budget samples for the exit-10 decision.
+	overBudget       atomic.Bool
+	overBudgetStreak atomic.Int64
 }
 
 func New(clk clock.Clock, cfg config.Defaults) *Monitor {
@@ -42,6 +57,10 @@ func New(clk clock.Clock, cfg config.Defaults) *Monitor {
 	m.budget.Store(&Budget{MaxRSSMB: cfg.IDLEMaxRSSMB, MaxCPUPct: cfg.IDLEMaxCPUPct,
 		SampleEvery: cfg.SystemSampleEvery, Detail: "full"})
 	m.startCPU = time.Now()
+	// Starts healthy: Run used to assert this every tick, which is exactly
+	// what made the over-budget exit dead code. Now it is set once here;
+	// faults latch via SetHealthy(false) until explicitly cleared.
+	m.healthy.Store(true)
 	return m
 }
 
@@ -68,7 +87,15 @@ func (m *Monitor) Degrade(detail string) {
 	}
 }
 
-func (m *Monitor) Healthy() bool     { return m.healthy.Load() }
+// Healthy is the executor's gate (SI-7, module-contracts §3): false after a
+// fault latched via SetHealthy(false), and false while the last self-sample
+// is over the hard RSS budget. The over-budget half recovers by itself on the
+// next under-budget sample — Run must not unconditionally SetHealthy(true),
+// which used to re-open the gate in the same tick it was closed and made the
+// self-protective exit dead code.
+func (m *Monitor) Healthy() bool {
+	return m.healthy.Load() && !m.overBudget.Load()
+}
 func (m *Monitor) SetHealthy(h bool) { m.healthy.Store(h) }
 
 // Sample records self-usage; called once per tick from the supervisor.
@@ -111,10 +138,19 @@ func (m *Monitor) Snapshot() SelfSnapshot {
 // performance-budget.md §5.
 func (m *Monitor) ObserveAndMaybeDegrade() SelfSnapshot {
 	s := m.Snapshot()
+	over := s.RSSMB > hardRSSMB
+	m.overBudget.Store(over)
+	if over {
+		// failure-recovery §2 step 5: the exit itself is the supervisor's
+		// call; here we only count consecutive breaches so a single spike
+		// cannot flap the daemon. Polled via SelfExitReason.
+		m.overBudgetStreak.Add(1)
+	} else {
+		m.overBudgetStreak.Store(0)
+	}
 	switch {
-	case s.RSSMB > 400:
-		// self-protective exit is the supervisor's call; signal via Healthy()
-		m.healthy.Store(false)
+	case over:
+		// nothing to degrade into — the gate closes via Healthy()
 	case s.RSSMB > 200:
 		m.Degrade("minimal")
 	case s.RSSMB > 120:
@@ -133,8 +169,10 @@ func (m *Monitor) Run(ctx context.Context, ledgerBytes func() int64) {
 			return
 		case <-t.C():
 			m.Sample(ledgerBytes())
+			// No SetHealthy(true) here: Healthy() already reflects the
+			// over-budget condition through overBudget, and an unconditional
+			// reset would also clear faults latched via SetHealthy(false).
 			m.ObserveAndMaybeDegrade()
-			m.SetHealthy(true)
 		}
 	}
 }
@@ -142,8 +180,20 @@ func (m *Monitor) Run(ctx context.Context, ledgerBytes func() int64) {
 // ErrOverBudget returns a reason string when a hard cap is breached, else "".
 func (m *Monitor) ErrOverBudget() string {
 	s := m.Snapshot()
-	if s.RSSMB > 400 {
+	if s.RSSMB > hardRSSMB {
 		return "RSS > 400MB: self-protective exit (exit 10)"
 	}
 	return ""
+}
+
+// SelfExitReason reports the self-protective-exit reason once the hard RSS
+// limit has been breached for overBudgetChecks consecutive self-samples
+// (failure-recovery §2 step 5 → exit 10). "" means keep running. The caller
+// (cmd/mempilotd) polls this once per system tick and exits on non-empty.
+func (m *Monitor) SelfExitReason() string {
+	if m.overBudgetStreak.Load() < overBudgetChecks {
+		return ""
+	}
+	return fmt.Sprintf("own RSS > %dMB for %d consecutive checks: self-protective exit (exit 10)",
+		hardRSSMB, overBudgetChecks)
 }

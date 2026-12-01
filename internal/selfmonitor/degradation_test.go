@@ -43,3 +43,72 @@ func TestST20HardLimitExit(t *testing.T) {
 		t.Errorf("over-budget reason missing")
 	}
 }
+
+// SI-7 / failure-recovery §2 step 5: exit 10 requires overBudgetChecks
+// consecutive over-budget samples, not a single spike.
+func TestSelfExitRequiresConsecutiveBreaches(t *testing.T) {
+	m := New(clock.NewFake(time.Unix(0, 0)), config.DefaultsForTests())
+	over := func() { m.snap.rssBytes.Store(401 << 20); m.ObserveAndMaybeDegrade() }
+
+	// Below the threshold: no exit reason, even though each sample breaches.
+	for i := 0; i < overBudgetChecks-1; i++ {
+		over()
+		if r := m.SelfExitReason(); r != "" {
+			t.Fatalf("exit reason after %d breaches: %q", i+1, r)
+		}
+	}
+	// Third consecutive breach trips the exit.
+	over()
+	if r := m.SelfExitReason(); r == "" {
+		t.Fatal("no exit reason after 3 consecutive breaches")
+	}
+}
+
+// A single spike below the consecutive threshold must not trigger exit, and
+// the streak must reset on an under-budget sample.
+func TestSelfExitStreakResets(t *testing.T) {
+	m := New(clock.NewFake(time.Unix(0, 0)), config.DefaultsForTests())
+	setRSS := func(mb int) { m.snap.rssBytes.Store(int64(mb) << 20); m.ObserveAndMaybeDegrade() }
+
+	setRSS(401)
+	setRSS(401)
+	setRSS(100) // dip below the hard limit — streak resets
+	setRSS(401)
+	setRSS(401)
+	if r := m.SelfExitReason(); r != "" {
+		t.Fatalf("exit after interrupted streak: %q", r)
+	}
+	setRSS(401) // now genuinely 3 consecutive
+	if r := m.SelfExitReason(); r == "" {
+		t.Fatal("no exit reason after 3 consecutive breaches")
+	}
+}
+
+// Healthy() must reflect the over-budget condition and recover on its own,
+// and a latched fault via SetHealthy(false) must survive under-budget ticks.
+func TestHealthySemantics(t *testing.T) {
+	m := New(clock.NewFake(time.Unix(0, 0)), config.DefaultsForTests())
+	if !m.Healthy() {
+		t.Fatal("new monitor should start healthy")
+	}
+	m.snap.rssBytes.Store(401 << 20)
+	m.ObserveAndMaybeDegrade()
+	if m.Healthy() {
+		t.Error("over-budget sample must close the gate")
+	}
+	m.snap.rssBytes.Store(100 << 20)
+	m.ObserveAndMaybeDegrade()
+	if !m.Healthy() {
+		t.Error("gate must reopen once RSS is back under budget")
+	}
+	// A latched fault is not cleared by the monitor's own observations.
+	m.SetHealthy(false)
+	m.ObserveAndMaybeDegrade()
+	if m.Healthy() {
+		t.Error("SetHealthy(false) fault must persist across observations")
+	}
+	m.SetHealthy(true)
+	if !m.Healthy() {
+		t.Error("SetHealthy(true) must clear the fault")
+	}
+}

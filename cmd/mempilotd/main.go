@@ -180,6 +180,17 @@ func run(dataRoot, cfgPath string) error {
 			case <-ctx.Done():
 				return
 			case <-t.C():
+				// SI-7 self-protective exit (failure-recovery §2 step 5):
+				// the monitor counts consecutive hard-budget breaches on
+				// its own cadence; once the spec'd count is reached the
+				// daemon exits 10 rather than being OOM-killed. The ledger
+				// Append syncs before os.Exit, so the reason survives.
+				// Checked before sampling so a sample error cannot delay it.
+				if reason := mon.SelfExitReason(); reason != "" {
+					_ = lg.Append(map[string]any{"kind": "self_exit", "at": time.Now().UTC(), "reason": reason})
+					fmt.Fprintln(os.Stderr, "mempilotd:", reason)
+					os.Exit(10)
+				}
 				s, err := plat.SampleSystem(ctx)
 				if err != nil {
 					// record the failure as an event — missing evidence is visible (SI-4)
