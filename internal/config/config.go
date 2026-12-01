@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Defaults — single source; MP-REQ values cite these.
@@ -101,7 +102,7 @@ func (c Config) Validate() error {
 	}
 	if c.AutoRelief != nil {
 		for _, k := range c.AutoRelief.Keep {
-			if err := validateKeepEntry(k); err != nil {
+			if err := ValidateKeepEntry(k); err != nil {
 				return fmt.Errorf("autorelief.keep: %w", err)
 			}
 		}
@@ -109,11 +110,12 @@ func (c Config) Validate() error {
 	return nil
 }
 
-// validateKeepEntry rejects keep entries that cannot protect anything. A
+// ValidateKeepEntry rejects keep entries that cannot protect anything. A
 // silently-ignored keep is a safety hole — the operator believes a process
 // is protected while mpguard's matcher never sees the entry — so Validate
-// fails closed (the daemon refuses to start) rather than warn.
-func validateKeepEntry(entry string) error {
+// fails closed (the daemon refuses to start) rather than warn. mpguard
+// applies the same rule to its --keep flag.
+func ValidateKeepEntry(entry string) error {
 	e := strings.TrimSpace(entry)
 	if e == "" {
 		return fmt.Errorf("empty keep entry")
@@ -147,6 +149,25 @@ func validateKeepEntry(entry string) error {
 	// bugs, not keeps.
 	if strings.Trim(e, `/\.`) == "" {
 		return fmt.Errorf("keep entry %q is pure path traversal", e)
+	}
+	// mpguard splits --keep on commas, so a comma inside a config entry
+	// would silently become two keeps; control characters are never a
+	// meaningful matcher.
+	if strings.ContainsRune(e, ',') {
+		return fmt.Errorf("keep entry %q contains ',' — mpguard splits keeps on commas", e)
+	}
+	for _, r := range e {
+		if unicode.IsControl(r) {
+			return fmt.Errorf("keep entry %q contains a control character", e)
+		}
+	}
+	// An entry with no letter or digit can only match punctuation — ","
+	// (post-split it cannot occur), "()", "---" — which either matches
+	// nothing or, worse, nearly everything.
+	if strings.IndexFunc(e, func(r rune) bool {
+		return unicode.IsLetter(r) || unicode.IsDigit(r)
+	}) < 0 {
+		return fmt.Errorf("keep entry %q has no letters or digits — it cannot name a process", e)
 	}
 	return nil
 }

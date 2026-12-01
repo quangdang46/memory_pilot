@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"memory_pilot/internal/model"
+	"memory_pilot/platform"
 )
 
 // stopOwnedChild stops a MANAGED workload the daemon spawned via `mp run`.
@@ -25,6 +26,17 @@ import (
 func stopOwnedChild(ctx context.Context, o model.OwnedPidRef) string {
 	if o.Pid <= 1 {
 		return "refusing to signal pid<=1"
+	}
+	// Pid-reuse gate, same rule mpguard applies before every signal: between
+	// admit and now the workload may have exited and the kernel recycled the
+	// pid. Registry membership alone authorizes the OLD process, not whatever
+	// now holds the number — re-read the live identity and require the start
+	// time recorded at admit. Unreadable or mismatched identity fails closed.
+	fresh, ok := platform.LookupProcessIdentity(o.Pid)
+	if !ok || fresh.StartTime.IsZero() ||
+		fresh.StartTime.Unix() != o.StartSec ||
+		int64(fresh.StartTime.Nanosecond()/1000) != o.StartUsec {
+		return "pid identity changed since admit (gone or reused) — refusing to signal"
 	}
 	target := int(o.Pid)
 	if o.Pgid > 1 && o.Pgid != o.Pid && isOwnGroup(o.Pid, o.Pgid) {

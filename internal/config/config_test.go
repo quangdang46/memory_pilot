@@ -50,6 +50,10 @@ func TestValidateKeepEntries(t *testing.T) {
 		"port signed":        {"port:+80"},
 		"port trailing junk": {"port:80x"},
 		"port uppercase":     {"PORT:80"},
+		"comma splits keeps": {"foo,bar"},
+		"punctuation only":   {"()"},
+		"dashes only":        {"---"},
+		"control char":       {"no\tde"},
 		"one bad spoils all": {"node", "..", "port:9"},
 	}
 	for name, keep := range invalid {

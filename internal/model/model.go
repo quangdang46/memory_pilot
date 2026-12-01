@@ -196,4 +196,10 @@ type Event struct {
 type OwnedPidRef struct {
 	Pid  int32
 	Pgid int32
+	// StartSec/StartUsec are the process-start identity recorded at admit
+	// time. The signal call site re-reads the live identity immediately
+	// before signalling: pids are recycled, and without this check a dead
+	// workload's authorization can land on an unrelated process.
+	StartSec  int64
+	StartUsec int64
 }

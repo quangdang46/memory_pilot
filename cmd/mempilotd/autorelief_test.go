@@ -12,22 +12,19 @@ import (
 // Measured failure this guards: the first autoRelief searched fixed paths and
 // PATH only, found nothing, and the autonomous path was dead in production.
 func TestMPGuardCandidatesPrefersExecutableDir(t *testing.T) {
-	got := mpguardCandidates("/x/bin/mempilotd", "/home/u", "")
+	got := mpguardCandidates("/x/bin/mempilotd")
 	if got[0] != "/x/bin/mpguard" {
 		t.Fatalf("first candidate is not beside the daemon: %v", got)
 	}
 }
 
-func TestMPGuardCandidatesCoversHomeAndPath(t *testing.T) {
-	got := mpguardCandidates("", "/home/u", "/a:/b")
-	want := []string{
-		"/home/u/bin/mpguard",
-		"/home/u/.local/bin/mpguard",
-		"/opt/homebrew/bin/mpguard",
-		"/usr/local/bin/mpguard",
-		"/a/mpguard",
-		"/b/mpguard",
-	}
+// User-writable locations are excluded on purpose: ~/bin, ~/.local/bin and
+// PATH dirs are all writable by any same-uid process, and the daemon execs
+// the first hit with --yes. Only the exe-adjacent path and the admin-managed
+// bin dirs are trusted.
+func TestMPGuardCandidatesSkipsUserWritableDirs(t *testing.T) {
+	got := mpguardCandidates("")
+	want := []string{"/opt/homebrew/bin/mpguard", "/usr/local/bin/mpguard"}
 	if len(got) != len(want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}

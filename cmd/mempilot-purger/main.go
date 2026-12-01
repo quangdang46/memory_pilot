@@ -45,8 +45,14 @@ const (
 	ownerFile  = "/var/db/mempilot-purger.owner"
 )
 
-// purgeSem is the single-flight gate: capacity 1, held for the whole purge.
+// purgeSem is the single-flight gate: capacity 1, held only while purge
+// actually runs — never while waiting for the request line.
 var purgeSem = make(chan struct{}, 1)
+
+// handlerSem caps concurrent connections. Each handler can block in
+// ReadString for up to the 90 s deadline; without a cap an owner-uid
+// connection flood accumulates goroutines.
+var handlerSem = make(chan struct{}, 32)
 
 func main() {
 	// Go's unix listener unlinks a stale socket file before binding, so no
@@ -67,9 +73,20 @@ func main() {
 	for {
 		conn, err := l.Accept()
 		if err != nil {
+			// A persistent listener failure must not busy-spin the daemon.
+			time.Sleep(100 * time.Millisecond)
 			continue
 		}
-		go handle(conn)
+		select {
+		case handlerSem <- struct{}{}:
+			go func() {
+				defer func() { <-handlerSem }()
+				handle(conn)
+			}()
+		default:
+			// Saturated: refuse the connection rather than queue goroutines.
+			conn.Close()
+		}
 	}
 }
 
@@ -79,13 +96,23 @@ func handle(conn net.Conn) {
 
 	// Authenticate before reading a single byte of request: a peer that is
 	// not the installing user gets refused regardless of what it would have
-	// asked for, and a peer that sends nothing cannot hold the slot.
+	// asked for.
 	if _, _, ok := authorize(conn); !ok {
 		fmt.Fprintln(conn, "err forbidden")
 		return
 	}
 
-	// Single-flight: reject rather than queue. See the package comment.
+	// One line in, one answer out. Anything else is ignored — there is no
+	// protocol beyond "please purge". The read happens BEFORE the
+	// single-flight slot is taken: a peer that connects and sends nothing
+	// must not be able to squat the only purge slot until the deadline.
+	// A peer that disconnects without asking gets no purge at all.
+	if _, err := bufio.NewReader(conn).ReadString('\n'); err != nil {
+		return
+	}
+
+	// Single-flight: reject rather than queue, and hold the slot only for
+	// the purge itself. See the package comment.
 	select {
 	case purgeSem <- struct{}{}:
 		defer func() { <-purgeSem }()
@@ -93,10 +120,6 @@ func handle(conn net.Conn) {
 		fmt.Fprintln(conn, "err busy")
 		return
 	}
-
-	// One line in, one answer out. Anything else is ignored — there is no
-	// protocol beyond "please purge".
-	_, _ = bufio.NewReader(conn).ReadString('\n')
 
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)

@@ -17,9 +17,10 @@ type Store interface {
 type fsStore struct{ root string }
 
 func New(root string) (Store, error) {
-	if err := os.MkdirAll(root, 0o755); err != nil {
+	if err := os.MkdirAll(root, 0o700); err != nil {
 		return nil, err
 	}
+	_ = os.Chmod(root, 0o700)
 	return &fsStore{root: root}, nil
 }
 
@@ -81,11 +82,11 @@ func (s *fsStore) WriteAtomic(name string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return err
 	}
 	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
 	}
 	return os.Rename(tmp, p)

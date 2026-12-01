@@ -25,7 +25,7 @@ type Impl struct {
 }
 
 func New() (*Impl, error) {
-	if err := loadLibSystem(); err != nil {
+	if err := ensureLibSystem(); err != nil {
 		return nil, err
 	}
 	ps, ok := sysctlUint64("hw.pagesize")
@@ -45,6 +45,12 @@ func New() (*Impl, error) {
 // a pid recycled since the snapshot is never signalled. ok=false means the
 // pid is gone or unreadable; callers must treat that as "do not act".
 func LookupIdentity(pid int32) (model.ProcessIdentity, bool) {
+	// Package-level entry point: callers (mpguard, executor) may not have
+	// constructed an Impl, so ensure the symbols are loaded here rather than
+	// panicking inside purego on a nil fn pointer.
+	if err := ensureLibSystem(); err != nil {
+		return model.ProcessIdentity{}, false
+	}
 	bi, ok := bsdInfo(pid)
 	if !ok {
 		return model.ProcessIdentity{}, false

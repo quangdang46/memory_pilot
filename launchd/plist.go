@@ -39,7 +39,12 @@ func Plist(binPath, dataRoot, configPath string) string {
     <string>%s</string>
 %s  </array>
   <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
+  <!-- Restart on any non-zero self-exit (3/4/10/11/12), never on a clean
+       exit 0; ThrottleInterval 60 bounds restart storms (cli-surface §5.2,
+       failure-recovery §2). -->
+  <key>KeepAlive</key>
+  <dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>60</integer>
   <key>ProcessType</key><string>Standard</string>
   <key>Nice</key><integer>10</integer>
   <key>StandardOutPath</key><string>%s/launchd.out.log</string>

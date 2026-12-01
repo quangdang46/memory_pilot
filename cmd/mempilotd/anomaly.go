@@ -137,6 +137,22 @@ type crashLoopCandidate struct {
 	pids   []int32
 }
 
+// procIdent is the full process identity used to key per-tick state. A bare
+// pid is not an identity: the kernel recycles pids, and a recycled pid whose
+// new process is larger would read as a >512 MB "spike" and get killed at
+// Critical. Keying on (pid, start) makes a recycle look like a new process —
+// no delta, no false spike.
+type procIdent struct {
+	pid       int32
+	startSec  int64
+	startUsec int64
+}
+
+func identKey(id model.ProcessIdentity) procIdent {
+	return procIdent{pid: id.Pid, startSec: id.StartTime.Unix(),
+		startUsec: int64(id.StartTime.Nanosecond() / 1000)}
+}
+
 // spikeSample is one process that jumped in footprint since the last tick.
 type spikeSample struct {
 	pid         int32
@@ -162,7 +178,10 @@ func (h *daemonHandler) crashLoopCandidates(snap model.ProcessSnapshot) []crashL
 		byExe[exe] = append(byExe[exe], p.Identity.Pid)
 	}
 	var out []crashLoopCandidate
-	for exe, times := range h.spawnTimes {
+	h.mu.Lock()
+	spawnTimes := h.spawnTimes
+	h.mu.Unlock()
+	for exe, times := range spawnTimes {
 		if len(times) < crashLoopMinSpawns {
 			continue
 		}
@@ -203,7 +222,7 @@ func (h *daemonHandler) spikeCandidates(snap model.ProcessSnapshot) []spikeSampl
 	h.mu.Unlock()
 	var out []spikeSample
 	for _, p := range snap.Processes {
-		old, ok := prev[p.Identity.Pid]
+		old, ok := prev[identKey(p.Identity)]
 		if !ok || p.FootprintBytes <= old {
 			continue
 		}
@@ -241,16 +260,17 @@ func (h *daemonHandler) noteProcPids(snap model.ProcessSnapshot) {
 	// any exe with enough instances trips crash-loop on tick one.
 	baseline := h.prevProcPids == nil
 	if h.prevProcPids == nil {
-		h.prevProcPids = map[int32]bool{}
-		h.prevProcFp = map[int32]uint64{}
+		h.prevProcPids = map[procIdent]bool{}
+		h.prevProcFp = map[procIdent]uint64{}
 		h.spawnTimes = map[string][]time.Time{}
 	}
-	live := make(map[int32]bool, len(snap.Processes))
-	fp := make(map[int32]uint64, len(snap.Processes))
+	live := make(map[procIdent]bool, len(snap.Processes))
+	fp := make(map[procIdent]uint64, len(snap.Processes))
 	for _, p := range snap.Processes {
-		live[p.Identity.Pid] = true
-		fp[p.Identity.Pid] = p.FootprintBytes
-		if baseline || h.prevProcPids[p.Identity.Pid] {
+		k := identKey(p.Identity)
+		live[k] = true
+		fp[k] = p.FootprintBytes
+		if baseline || h.prevProcPids[k] {
 			continue
 		}
 		// First sighting of this pid = a spawn. Key on the image path: two

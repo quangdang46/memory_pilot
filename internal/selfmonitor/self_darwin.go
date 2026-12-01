@@ -36,17 +36,20 @@ type rusageV4 struct {
 	_                           [21]uint64
 }
 
-func selfRSSBytes() uint64 {
+// selfRSSBytes returns the daemon's own phys_footprint. ok=false means the
+// measurement FAILED (symbols unresolved, syscall error) — it is NOT a
+// zero-footprint reading, and callers must not treat it as one (SI-4).
+func selfRSSBytes() (uint64, bool) {
 	ensureLoaded()
 	if addrProcPidRusage == 0 {
-		return 0
+		return 0, false
 	}
 	var ru rusageV4
 	r, _, _ := purego.SyscallN(addrProcPidRusage, uintptr(ownPid()), 4, uintptr(unsafe.Pointer(&ru)), 0, 0, 0)
 	if r != 0 {
-		return 0
+		return 0, false
 	}
-	return ru.PhysFootprint
+	return ru.PhysFootprint, true
 }
 
 func selfCPURusage() (user, sys float64) {

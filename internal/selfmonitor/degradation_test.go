@@ -112,3 +112,33 @@ func TestHealthySemantics(t *testing.T) {
 		t.Error("SetHealthy(true) must clear the fault")
 	}
 }
+
+// SI-4: an unreadable self-RSS is missing evidence, not a calm zero. Failed
+// reads must neither reset the over-budget streak nor report a verdict, and
+// enough consecutive failures trigger the same self-exit.
+func TestSelfExitOnUnreadableRSS(t *testing.T) {
+	m := New(clock.NewFake(time.Unix(0, 0)), config.DefaultsForTests())
+	m.snap.rssBytes.Store(401 << 20)
+	m.snap.rssOK.Store(true)
+	m.ObserveAndMaybeDegrade() // one genuine breach: streak = 1
+
+	unreadable := func() {
+		m.snap.rssOK.Store(false)
+		m.ObserveAndMaybeDegrade()
+	}
+	for i := 0; i < overBudgetChecks; i++ {
+		unreadable()
+	}
+	// The breach streak must have been left alone (still 1, not reset, not
+	// extended by phantom reads) — but the failure streak trips the exit.
+	if r := m.SelfExitReason(); r == "" {
+		t.Fatal("no exit reason after consecutive unreadable samples")
+	}
+	// A successful under-budget read clears the failure streak.
+	m.snap.rssOK.Store(true)
+	m.snap.rssBytes.Store(100 << 20)
+	m.ObserveAndMaybeDegrade()
+	if r := m.SelfExitReason(); r != "" {
+		t.Fatalf("exit reason persisted after readable under-budget sample: %q", r)
+	}
+}

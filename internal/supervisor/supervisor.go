@@ -12,11 +12,17 @@ import (
 // SingleInstance takes an exclusive flock on <dataRoot>/mempilot.lock.
 // Returns the lock file (hold it for process lifetime) or an error (SI-8).
 func SingleInstance(dataRoot string) (*os.File, error) {
-	if err := os.MkdirAll(dataRoot, 0o755); err != nil {
+	// 0700, not 0755: the data root holds the ledger — a fingerprint of every
+	// process name, path and pid the daemon observed. On a multi-user machine
+	// that is not world-readable data.
+	if err := os.MkdirAll(dataRoot, 0o700); err != nil {
 		return nil, err
 	}
+	// MkdirAll leaves an existing directory's mode alone; tighten installs
+	// created before the mode changed.
+	_ = os.Chmod(dataRoot, 0o700)
 	p := filepath.Join(dataRoot, "mempilot.lock")
-	f, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR, 0o644)
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}

@@ -27,6 +27,7 @@ import (
 	"syscall"
 	"time"
 
+	"memory_pilot/internal/config"
 	"memory_pilot/internal/model"
 	"memory_pilot/platform"
 )
@@ -92,6 +93,12 @@ func main() {
 		k = strings.TrimSpace(k)
 		if k == "" {
 			continue
+		}
+		// Same rule config.Validate applies to autorelief.keep: a keep that
+		// cannot match anything silently protects nothing, which is a safety
+		// hole — fail loudly instead.
+		if err := config.ValidateKeepEntry(k); err != nil {
+			fatal("invalid --keep entry %q: %v", k, err)
 		}
 		if strings.HasPrefix(k, "port:") {
 			keepPorts = append(keepPorts, strings.TrimPrefix(k, "port:"))
@@ -543,15 +550,15 @@ func agentProtectedPids(snap model.ProcessSnapshot) map[int32]bool {
 // restricted to the agent list so desktop processes do not claim whole
 // terminal subtrees (every shell descends from wezterm-gui).
 func isAgentProcess(name, exe string) bool {
-	if agentKey(name) {
-		return true
-	}
 	for _, seg := range strings.Split(strings.ToLower(exe), "/") {
 		if agentKey(seg) {
 			return true
 		}
 	}
-	return false
+	// Same comm-mutation rule as isProtectedProcess: a comm-only agent match
+	// must be corroborated by the image basename, or any process could rename
+	// itself "claude" and shield its whole subtree from selection.
+	return agentKey(name) && agentKey(baseName(exe))
 }
 
 func agentKey(s string) bool {
@@ -648,16 +655,14 @@ var protectedAgentNames = map[string]bool{
 // from them is the operating system.
 var protectedSystemPrefixes = []string{
 	"/System/", "/usr/libexec/", "/usr/sbin/", "/Library/Apple/",
+	"/bin/", "/sbin/", "/usr/bin/",
 }
 
 func isProtectedProcess(name, exe string, extra map[string]bool) bool {
-	if protectedKey(name, extra) {
-		return true
-	}
+	low := strings.ToLower(exe)
 	// Match every path segment: an agent may run as .../versions/2.1.312, and
 	// the npm-installed agents carry a .exe suffix even on macOS
 	// (opencode.exe), so the bare name alone does not match.
-	low := strings.ToLower(exe)
 	for _, seg := range strings.Split(low, "/") {
 		if protectedKey(seg, extra) {
 			return true
@@ -675,7 +680,13 @@ func isProtectedProcess(name, exe string, extra map[string]bool) bool {
 			return true
 		}
 	}
-	return false
+	// The comm name is checked LAST and only with corroboration: pbi_comm is
+	// mutable (setprogname), so a bare comm match would let any process
+	// rename itself "finder" or "claude" and become unkillable. The match
+	// counts only when the executable's own basename satisfies the same
+	// key — which every legitimately named process does anyway, since its
+	// image carries the name.
+	return protectedKey(name, extra) && protectedKey(baseName(exe), extra)
 }
 
 // keepProtectedPids resolves --keep into the set of pids that must survive:
@@ -748,8 +759,12 @@ func keepMatch(p model.ProcessSample, keep map[string]bool) bool {
 func listeningServicePids() (map[int32]bool, error) {
 	out := map[int32]bool{}
 	// Absolute path: the daemon's launchd PATH is minimal, and a missing
-	// lsof must be an error, not a silent empty protection set.
-	b, err := exec.Command("/usr/sbin/lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-t").Output()
+	// lsof must be an error, not a silent empty protection set. The timeout
+	// keeps a wedged lsof from stalling the whole run — callers already
+	// treat an error as "cannot enumerate ⇒ do not kill" (SI-4).
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	b, err := exec.CommandContext(ctx, "/usr/sbin/lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-t").Output()
 	if err != nil {
 		return nil, err
 	}
@@ -771,7 +786,9 @@ func listeningPids(ports []string) []int32 {
 		if port == "" {
 			continue
 		}
-		b, err := exec.Command("/usr/sbin/lsof", "-nP", "-tiTCP:"+port, "-sTCP:LISTEN").Output()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		b, err := exec.CommandContext(ctx, "/usr/sbin/lsof", "-nP", "-tiTCP:"+port, "-sTCP:LISTEN").Output()
+		cancel()
 		if err != nil {
 			continue
 		}

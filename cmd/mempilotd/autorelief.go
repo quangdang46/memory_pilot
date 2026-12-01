@@ -52,31 +52,24 @@ type mpguardReport struct {
 	} `json:"failed"`
 }
 
-// mpguardCandidates lists where the helper binary may live, most likely
-// first. The daemon's own directory wins: `make build` puts both binaries in
-// bin/, which is also where the launchd plist points.
-func mpguardCandidates(exePath, home, pathEnv string) []string {
+// mpguardCandidates lists where the helper binary may live. Only locations
+// an unprivileged same-uid process cannot trivially plant a file in are
+// trusted: the daemon's own directory (make build puts both binaries in
+// bin/) and the two admin-managed bin dirs. ~/bin, ~/.local/bin and PATH
+// dirs are deliberately absent — any same-uid process can write there, and
+// the daemon would exec whatever it found with --yes, bypassing mpguard's
+// entire protection analysis.
+func mpguardCandidates(exePath string) []string {
 	var out []string
 	if exePath != "" {
 		out = append(out, filepath.Join(filepath.Dir(exePath), "mpguard"))
 	}
-	if home != "" {
-		out = append(out, filepath.Join(home, "bin", "mpguard"),
-			filepath.Join(home, ".local", "bin", "mpguard"))
-	}
-	out = append(out, "/opt/homebrew/bin/mpguard", "/usr/local/bin/mpguard")
-	for _, dir := range strings.Split(pathEnv, string(os.PathListSeparator)) {
-		if dir != "" {
-			out = append(out, filepath.Join(dir, "mpguard"))
-		}
-	}
-	return out
+	return append(out, "/opt/homebrew/bin/mpguard", "/usr/local/bin/mpguard")
 }
 
 func findMPGuard() string {
 	exe, _ := os.Executable()
-	home, _ := os.UserHomeDir()
-	for _, p := range mpguardCandidates(exe, home, os.Getenv("PATH")) {
+	for _, p := range mpguardCandidates(exe) {
 		if st, err := os.Stat(p); err == nil && !st.IsDir() {
 			return p
 		}

@@ -33,6 +33,7 @@ type Budget struct {
 
 type snapshot struct {
 	rssBytes   atomic.Int64
+	rssOK      atomic.Bool  // last selfRSSBytes() read succeeded
 	cpuSeconds atomic.Int64 // user+sys via rusage, sampled
 	goroutines atomic.Int64
 	ledgerSize atomic.Int64
@@ -50,6 +51,11 @@ type Monitor struct {
 	// consecutive over-budget samples for the exit-10 decision.
 	overBudget       atomic.Bool
 	overBudgetStreak atomic.Int64
+	// rssFailStreak counts consecutive samples where self-RSS could not be
+	// read at all. A daemon that cannot measure itself must not report
+	// calm: enough consecutive failures trigger the same self-exit as an
+	// over-budget streak (SI-4 — missing evidence never looks calm).
+	rssFailStreak atomic.Int64
 }
 
 func New(clk clock.Clock, cfg config.Defaults) *Monitor {
@@ -61,6 +67,10 @@ func New(clk clock.Clock, cfg config.Defaults) *Monitor {
 	// what made the over-budget exit dead code. Now it is set once here;
 	// faults latch via SetHealthy(false) until explicitly cleared.
 	m.healthy.Store(true)
+	// Optimistic until proven otherwise: the first Sample either confirms
+	// readability or latches rssOK=false. Starting false would make every
+	// pre-sample observation a "failed read".
+	m.snap.rssOK.Store(true)
 	return m
 }
 
@@ -100,14 +110,22 @@ func (m *Monitor) SetHealthy(h bool) { m.healthy.Store(h) }
 
 // Sample records self-usage; called once per tick from the supervisor.
 func (m *Monitor) Sample(ledgerBytes int64) {
-	rss := selfRSSBytes()
-	m.snap.rssBytes.Store(int64(rss))
+	if rss, ok := selfRSSBytes(); ok {
+		m.snap.rssBytes.Store(int64(rss))
+		m.snap.rssOK.Store(true)
+	} else {
+		// Keep the last known RSS for display, but mark the read failed so
+		// ObserveAndMaybeDegrade neither clears nor extends the breach
+		// streak on evidence it does not have.
+		m.snap.rssOK.Store(false)
+	}
 	m.snap.goroutines.Store(int64(runtime.NumGoroutine()))
 	m.snap.ledgerSize.Store(ledgerBytes)
 }
 
 type SelfSnapshot struct {
 	RSSMB      float64
+	RSSOK      bool // false: last self-RSS read failed; RSSMB is stale
 	Goroutines int
 	LedgerMB   float64
 	CPUPct     float64
@@ -127,6 +145,7 @@ func (m *Monitor) Snapshot() SelfSnapshot {
 	}
 	return SelfSnapshot{
 		RSSMB:      float64(m.snap.rssBytes.Load()) / 1e6,
+		RSSOK:      m.snap.rssOK.Load(),
 		Goroutines: int(m.snap.goroutines.Load()),
 		LedgerMB:   float64(m.snap.ledgerSize.Load()) / 1e6,
 		CPUPct:     pct,
@@ -138,6 +157,15 @@ func (m *Monitor) Snapshot() SelfSnapshot {
 // performance-budget.md §5.
 func (m *Monitor) ObserveAndMaybeDegrade() SelfSnapshot {
 	s := m.Snapshot()
+	if !s.RSSOK {
+		// No measurement, no verdict: leave overBudget and its streak
+		// exactly as they were and skip the degrade ladder — a failed read
+		// must neither clear a real breach nor invent one. The failure
+		// streak is what SelfExitReason watches.
+		m.rssFailStreak.Add(1)
+		return s
+	}
+	m.rssFailStreak.Store(0)
 	over := s.RSSMB > hardRSSMB
 	m.overBudget.Store(over)
 	if over {
@@ -161,8 +189,11 @@ func (m *Monitor) ObserveAndMaybeDegrade() SelfSnapshot {
 
 // Run wires periodic self-sampling; returns when ctx is done.
 func (m *Monitor) Run(ctx context.Context, ledgerBytes func() int64) {
-	t := m.clk.NewTicker(m.Budget().SampleEvery)
-	defer t.Stop()
+	interval := m.Budget().SampleEvery
+	t := m.clk.NewTicker(interval)
+	// Closure, not `defer t.Stop()`: the ticker is replaced when Degrade()
+	// changes SampleEvery, and the deferred call must stop the CURRENT one.
+	defer func() { t.Stop() }()
 	for {
 		select {
 		case <-ctx.Done():
@@ -173,6 +204,14 @@ func (m *Monitor) Run(ctx context.Context, ledgerBytes func() int64) {
 			// over-budget condition through overBudget, and an unconditional
 			// reset would also clear faults latched via SetHealthy(false).
 			m.ObserveAndMaybeDegrade()
+			// Degrade() may have stretched SampleEvery (SI-6 backoff);
+			// the ticker is the only consumer, so rebuild it when the
+			// budget changes or the backoff would be dead code.
+			if b := m.Budget().SampleEvery; b != interval {
+				t.Stop()
+				interval = b
+				t = m.clk.NewTicker(interval)
+			}
 		}
 	}
 }
@@ -191,6 +230,10 @@ func (m *Monitor) ErrOverBudget() string {
 // (failure-recovery §2 step 5 → exit 10). "" means keep running. The caller
 // (cmd/mempilotd) polls this once per system tick and exits on non-empty.
 func (m *Monitor) SelfExitReason() string {
+	if m.rssFailStreak.Load() >= overBudgetChecks {
+		return fmt.Sprintf("own RSS unreadable for %d consecutive checks: self-protective exit (exit 10)",
+			overBudgetChecks)
+	}
 	if m.overBudgetStreak.Load() < overBudgetChecks {
 		return ""
 	}

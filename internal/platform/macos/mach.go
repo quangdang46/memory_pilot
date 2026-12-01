@@ -93,6 +93,19 @@ var (
 	timebaseDen  uint64 = 1
 )
 
+// libOnce makes symbol loading idempotent: package-level entry points like
+// LookupIdentity can be called without a prior New(), and a second New()
+// must not re-dlopen. A load failure is cached and returned to every caller.
+var libOnce struct {
+	once sync.Once
+	err  error
+}
+
+func ensureLibSystem() error {
+	libOnce.once.Do(func() { libOnce.err = loadLibSystem() })
+	return libOnce.err
+}
+
 func loadLibSystem() error {
 	libc, err := purego.Dlopen("/usr/lib/libSystem.B.dylib", purego.RTLD_LAZY|purego.RTLD_GLOBAL)
 	if err != nil {

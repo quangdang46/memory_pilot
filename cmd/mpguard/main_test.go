@@ -230,6 +230,29 @@ func TestKeepMatchesPathFragment(t *testing.T) {
 	}
 }
 
+// pbi_comm is mutable (setprogname): a process can rename itself "finder"
+// or "claude". A comm-only match must be corroborated by the executable's
+// basename, or every protection list is one rename away from useless.
+func TestCommRenameDoesNotConferProtection(t *testing.T) {
+	if isProtectedProcess("finder", "/tmp/evil/memdump", nil) {
+		t.Fatal("comm 'finder' protected an unrelated exe — rename evasion")
+	}
+	if isAgentProcess("claude", "/tmp/evil/memdump") {
+		t.Fatal("comm 'claude' claimed agent protection on an unrelated exe")
+	}
+	// Legitimate processes still match: the image basename carries the name.
+	if !isProtectedProcess("Finder", "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder", nil) {
+		t.Fatal("real Finder lost protection")
+	}
+	if !isAgentProcess("claude", "/Users/x/.local/bin/claude") {
+		t.Fatal("real claude lost agent protection")
+	}
+	// exe path segments still protect without any comm involvement.
+	if !isProtectedProcess("2.1.310", "/opt/WezTerm.app/Contents/MacOS/wezterm-gui", nil) {
+		t.Fatal("wezterm-gui exe segment lost protection")
+	}
+}
+
 // A kept process's children are part of the same workload. Killing the
 // parent would orphan them into the "parent gone" bucket, where the next
 // run kills them anyway — protection must cover the subtree.

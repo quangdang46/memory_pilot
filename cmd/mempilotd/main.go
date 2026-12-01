@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -57,11 +58,17 @@ func defaultRoot() string {
 	return home + "/.local/share/mempilot"
 }
 
+// exitFor maps startup failures onto the daemon self-exit namespace
+// (cli-surface §5.2): 3 config, 4 lock held, 11 unrecoverable internal
+// fault. The daemon must never return the CLI namespace's 1–2 or 5.
 func exitFor(err error) int {
 	if _, ok := err.(configError); ok {
 		return 3
 	}
-	return 1
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return 4 // another instance holds the single-instance lock
+	}
+	return 11
 }
 
 type configError struct{ err error }
@@ -240,12 +247,19 @@ func run(dataRoot, cfgPath string) error {
 				// for a second full process scan on the faster system tick. A
 				// dead pid must not stay stop-authorized: the kernel reuses pids.
 				if handler.registry != nil {
-					live := make(map[int32]bool, len(snap.Processes))
+					live := make(map[int32]time.Time, len(snap.Processes))
 					for _, p := range snap.Processes {
-						live[p.Identity.Pid] = true
+						live[p.Identity.Pid] = p.Identity.StartTime
 					}
 					handler.mu.Lock()
-					n := handler.registry.Reap(func(pid int32) bool { return live[pid] })
+					// Pid presence is not enough: a recycled pid must not
+					// inherit the dead workload's stop authorization, so the
+					// identity tuple (pid + start) must still match.
+					n := handler.registry.Reap(func(o executor.OwnedPid) bool {
+						st, ok := live[o.Pid]
+						return ok && st.Unix() == o.StartSec &&
+							int64(st.Nanosecond()/1000) == o.StartUsec
+					})
 					if n > 0 {
 						handler.pipe.Owned = handler.registry.List()
 					}
@@ -817,8 +831,8 @@ type daemonHandler struct {
 	lastPurgeAt                    time.Time
 	lastOrphanReliefAt             time.Time
 	lastAnomalyKillAt              time.Time
-	prevProcPids                   map[int32]bool
-	prevProcFp                     map[int32]uint64
+	prevProcPids                   map[procIdent]bool
+	prevProcFp                     map[procIdent]uint64
 	spawnTimes                     map[string][]time.Time
 	anomalySeen                    map[string]time.Time
 	windowStart                    time.Time
@@ -871,7 +885,7 @@ func (h *daemonHandler) Handle(ctx context.Context, req ipc.Request) (ipc.Respon
 		// what it wrote before it broke and look fine.
 		ledgerOK, ledgerErr, ledgerSeq := h.lg.Health()
 		raw, _ := json.Marshal(map[string]any{
-			"healthy": h.mon.Healthy(), "rss_mb": s.RSSMB, "cpu_pct": s.CPUPct,
+			"healthy": h.mon.Healthy(), "rss_mb": s.RSSMB, "rss_ok": s.RSSOK, "cpu_pct": s.CPUPct,
 			"goroutines": s.Goroutines, "ledger_mb": s.LedgerMB, "detail": s.Budget.Detail,
 			"ledger_healthy": ledgerOK, "ledger_error": ledgerErr, "ledger_seq": ledgerSeq,
 			"kernel_level": lastLevel, "free_mb": lastFreeMB, "line": line,

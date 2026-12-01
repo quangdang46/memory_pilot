@@ -122,15 +122,24 @@ func TestST24L2Boundaries(t *testing.T) {
 func TestRegistryReapsDeadPids(t *testing.T) {
 	r := NewRegistry()
 	r.Register(OwnedPid{Pid: 999999, Pgid: 999999, Auth: "allow-stop"}) // certainly dead
-	r.Register(OwnedPid{Pid: 1, Pgid: 1, Auth: "allow-stop"})           // init: alive
-	alive := func(pid int32) bool { return pid == 1 }
-	if n := r.Reap(alive); n != 1 {
-		t.Errorf("reaped %d, want 1", n)
+	r.Register(OwnedPid{Pid: 1, Pgid: 1, Auth: "allow-stop"})           // init: alive pid, but no recorded start
+	start := time.Now()
+	// pid 2 simulates a live process whose identity still matches the
+	// record; pid 1's zero start can never match a real table entry, so it
+	// reads as recycled/gone — the fail-closed direction.
+	r.Register(OwnedPid{Pid: 2, Pgid: 2, Auth: "allow-stop",
+		StartSec: start.Unix(), StartUsec: int64(start.Nanosecond() / 1000)})
+	aliveByIdentity := func(o OwnedPid) bool {
+		return o.Pid != 999999 && o.StartSec == start.Unix() &&
+			o.StartUsec == int64(start.Nanosecond()/1000)
+	}
+	if n := r.Reap(aliveByIdentity); n != 2 {
+		t.Errorf("reaped %d, want 2 (dead pid + zero-start entry)", n)
 	}
 	if _, ok := r.Lookup(999999); ok {
 		t.Error("dead pid still registered (stop-authorized)")
 	}
-	if _, ok := r.Lookup(1); !ok {
-		t.Error("live pid was reaped")
+	if _, ok := r.Lookup(2); !ok {
+		t.Error("live pid with matching identity was reaped")
 	}
 }

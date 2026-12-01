@@ -44,16 +44,24 @@ func Open(dir, name string) (*Ledger, error) {
 }
 
 func openWith(dir, name string, rotate int64, keep int) (*Ledger, error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	// 0700: ledger rows carry process names, exe paths and pids — a usage
+	// fingerprint that does not belong to every local user.
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
+	_ = os.Chmod(dir, 0o700)
 	l := &Ledger{dir: dir, name: name, rotateBytes: rotate, keep: keep}
 	// recovery: salvage a crash-truncated tail (tolerate a partial final line)
 	files := l.files()
+	// Segments created before the 0600 change keep their old mode; tighten
+	// them on open rather than leaving historical rows world-readable.
+	for _, p := range files {
+		_ = os.Chmod(p, 0o600)
+	}
 	if len(files) > 0 {
 		cur := files[len(files)-1]
 		salvage(cur)
-		f, err := os.OpenFile(cur, os.O_APPEND|os.O_WRONLY, 0o644)
+		f, err := os.OpenFile(cur, os.O_APPEND|os.O_WRONLY, 0o600)
 		if err != nil {
 			return nil, err
 		}
@@ -119,7 +127,7 @@ func salvage(path string) {
 func (l *Ledger) rotateFile() error {
 	seq := l.seq + 1
 	p := filepath.Join(l.dir, fmt.Sprintf(lNamePattern, l.name, seq))
-	f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
 	}

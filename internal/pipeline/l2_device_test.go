@@ -16,6 +16,7 @@ import (
 	"memory_pilot/internal/model"
 	"memory_pilot/internal/policy"
 	"memory_pilot/internal/verify"
+	"memory_pilot/platform"
 )
 
 // End-to-end L2 on the real machine: a process this test spawns, registers as
@@ -39,8 +40,15 @@ func TestL2StopsRealOwnedProcessOnDevice(t *testing.T) {
 	lg := &recordingLedger{}
 	reg := executor.NewRegistry()
 	// The daemon spawned it (this test stands in for `mp run`) and the user
-	// gave prior authorization for managed stop.
-	reg.Register(executor.OwnedPid{Pid: pid, Pgid: pid, Auth: "allow-stop"})
+	// gave prior authorization for managed stop. The start identity is
+	// recorded exactly as the admit path does — stopOwnedChild revalidates
+	// it before signalling, so a zero value would (correctly) refuse.
+	ident, ok := platform.LookupProcessIdentity(pid)
+	if !ok {
+		t.Fatalf("cannot read identity of spawned pid %d", pid)
+	}
+	reg.Register(executor.OwnedPid{Pid: pid, Pgid: pid, Auth: "allow-stop",
+		StartSec: ident.StartTime.Unix(), StartUsec: int64(ident.StartTime.Nanosecond() / 1000)})
 	guard := &executor.ActionGuard{
 		Mode:     func() policy.Mode { return policy.ModeCanary },
 		Registry: reg, MaxAge: 30 * time.Second,

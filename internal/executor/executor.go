@@ -318,7 +318,9 @@ func (e *Executor) stopOwned(ctx context.Context, d Decision) string {
 	if !ok || o.Auth == "" {
 		return "not owned or unauthorized"
 	}
-	return stopOwnedChild(ctx, model.OwnedPidRef{Pid: o.Pid, Pgid: o.Pgid})
+	return stopOwnedChild(ctx, model.OwnedPidRef{
+		Pid: o.Pid, Pgid: o.Pgid, StartSec: o.StartSec, StartUsec: o.StartUsec,
+	})
 }
 
 // apply runs one actor and records what actually happened. An actor that
@@ -358,15 +360,18 @@ func boolStr(b bool) string {
 
 func i64str(n int64) string { return fmt.Sprintf("%d", n) }
 
-// Reap drops registry entries whose process no longer exists. A wrapper killed
-// with an uncatchable kill never sends admit_exit, so reaping is the only thing that stops
-// a dead (or recycled) pid from remaining stop-authorized.
-func (r *Registry) Reap(alive func(pid int32) bool) int {
+// Reap drops registry entries whose process no longer exists OR whose pid
+// was recycled to a different process. A wrapper killed with an uncatchable
+// kill never sends admit_exit, so reaping is the only thing that stops a
+// dead pid — or a recycled one carrying a different start time — from
+// remaining stop-authorized. alive receives the whole record so the caller
+// can compare the identity tuple, not just pid presence.
+func (r *Registry) Reap(alive func(o OwnedPid) bool) int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	n := 0
-	for pid := range r.owned {
-		if !alive(pid) {
+	for pid, o := range r.owned {
+		if !alive(o) {
 			delete(r.owned, pid)
 			n++
 		}
