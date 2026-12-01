@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -96,6 +98,55 @@ func (c Config) Validate() error {
 	}
 	if c.Overrides.LedgerKeep < 2 {
 		return fmt.Errorf("ledger_keep must be >= 2")
+	}
+	if c.AutoRelief != nil {
+		for _, k := range c.AutoRelief.Keep {
+			if err := validateKeepEntry(k); err != nil {
+				return fmt.Errorf("autorelief.keep: %w", err)
+			}
+		}
+	}
+	return nil
+}
+
+// validateKeepEntry rejects keep entries that cannot protect anything. A
+// silently-ignored keep is a safety hole — the operator believes a process
+// is protected while mpguard's matcher never sees the entry — so Validate
+// fails closed (the daemon refuses to start) rather than warn.
+func validateKeepEntry(entry string) error {
+	e := strings.TrimSpace(entry)
+	if e == "" {
+		return fmt.Errorf("empty keep entry")
+	}
+	if len(e) > 256 {
+		return fmt.Errorf("keep entry %q exceeds 256 characters", e)
+	}
+	lower := strings.ToLower(e)
+	if strings.HasPrefix(lower, "port:") {
+		// mpguard only recognises the lowercase form; "PORT:80" would be
+		// stored as a name fragment that matches nothing.
+		if !strings.HasPrefix(e, "port:") {
+			return fmt.Errorf("keep entry %q must use lowercase 'port:'", e)
+		}
+		ps := strings.TrimSpace(e[len("port:"):])
+		// Digits only: "+80" or " 80x" parse oddly downstream and would
+		// silently protect nothing.
+		for _, r := range ps {
+			if r < '0' || r > '9' {
+				return fmt.Errorf("keep entry %q has invalid TCP port (want 1-65535)", e)
+			}
+		}
+		n, err := strconv.Atoi(ps)
+		if err != nil || n < 1 || n > 65535 {
+			return fmt.Errorf("keep entry %q has invalid TCP port (want 1-65535)", e)
+		}
+		return nil
+	}
+	// An entry made only of path punctuation (".", "..", "/", "../..")
+	// either matches nearly every path or is meaningless — both are config
+	// bugs, not keeps.
+	if strings.Trim(e, `/\.`) == "" {
+		return fmt.Errorf("keep entry %q is pure path traversal", e)
 	}
 	return nil
 }

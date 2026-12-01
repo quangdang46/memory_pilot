@@ -271,6 +271,61 @@ func TestKeepProtectsDescendants(t *testing.T) {
 	}
 }
 
+// Pid reuse is the signal-time hazard: between the snapshot and the signal
+// the victim may exit and its number be recycled. sameProcess is the gate —
+// a fresh identity read must describe the same start time (and, when both
+// sides have a real path, the same executable) or no signal is sent.
+func TestSameProcessIdentityGate(t *testing.T) {
+	start := snapAt.Add(-3600 * time.Second)
+	exe := "/usr/local/bin/node"
+	fresh := func(startT time.Time, exePath string) model.ProcessIdentity {
+		return model.ProcessIdentity{Pid: 96329, StartTime: startT, Executable: exePath}
+	}
+
+	cases := []struct {
+		name  string
+		start time.Time
+		exe   string
+		fresh model.ProcessIdentity
+		ok    bool
+		want  bool
+	}{
+		{"same identity", start, exe, fresh(start, exe), true, true},
+		{"pid gone", start, exe, model.ProcessIdentity{}, false, false},
+		{"recycled pid, new start", start, exe,
+			fresh(start.Add(30*time.Second), exe), true, false},
+		{"same second, different usec still same", start, exe,
+			fresh(start.Add(500*time.Microsecond), exe), true, true},
+		{"different exe, same start", start, exe,
+			fresh(start, "/usr/local/bin/other"), true, false},
+		{"fresh exe unreadable is not evidence", start, exe,
+			fresh(start, "node"), true, true},
+		{"zero fresh start", start, exe,
+			fresh(time.Time{}, exe), true, false},
+	}
+	for _, c := range cases {
+		if got := sameProcess(c.start, c.exe, c.fresh, c.ok); got != c.want {
+			t.Errorf("%s: sameProcess = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// Victims must carry the snapshot start time or the signal-time re-check has
+// nothing to compare against — every selector populates it.
+func TestVictimsCarryStartTime(t *testing.T) {
+	snap := snapOf(proc(96329, 1, "node", "/usr/local/bin/node", 1909, 264000, 24.2))
+	for _, v := range selectVictims(snap, 256<<20, nil) {
+		if v.startTime.IsZero() {
+			t.Fatal("selected victim has no start time; signal-time revalidation impossible")
+		}
+	}
+	for _, v := range explicitVictims(snap, map[int32]bool{96329: true}, nil) {
+		if v.startTime.IsZero() {
+			t.Fatal("explicit victim has no start time; signal-time revalidation impossible")
+		}
+	}
+}
+
 // The -keep flag adds names without removing any built-in protection.
 func TestExtraKeepIsAdditive(t *testing.T) {
 	snap := snapOf(proc(500, 1, "mybuild", "/opt/bin/mybuild", 900, 264000, 1))

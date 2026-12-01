@@ -39,6 +39,29 @@ func New() (*Impl, error) {
 	return &Impl{pageSize: ps, totalRAM: ram, start: map[int32]uint64{}}, nil
 }
 
+// LookupIdentity re-reads one pid's identity tuple (start time, parent,
+// executable) for callers that must revalidate a pid between a scan and an
+// action on it — mpguard re-checks this immediately before every signal so
+// a pid recycled since the snapshot is never signalled. ok=false means the
+// pid is gone or unreadable; callers must treat that as "do not act".
+func LookupIdentity(pid int32) (model.ProcessIdentity, bool) {
+	bi, ok := bsdInfo(pid)
+	if !ok {
+		return model.ProcessIdentity{}, false
+	}
+	ident := model.ProcessIdentity{
+		Pid: pid, Ppid: int32(bi.Ppid),
+		StartTime: time.Unix(int64(bi.StartTvsec), int64(bi.StartTvusec)*1000),
+	}
+	if path, ok := executablePath(pid); ok {
+		ident.Executable = path
+		ident.Name = bi.commName()
+	} else {
+		ident.Executable = bi.commName()
+	}
+	return ident, true
+}
+
 func (i *Impl) Name() string { return "macos" }
 
 func (i *Impl) Info() contract.PlatformInfo {

@@ -196,7 +196,26 @@ func main() {
 	}
 
 	var killed, failed int
+	// Victims by pid, for the signal-time identity re-check. Between the
+	// scan and each signal a victim may exit and its pid be recycled by an
+	// unrelated process; the re-check is what keeps the signal on the
+	// process that was judged.
+	victims := make(map[int32]victim, len(cands))
 	for _, c := range cands {
+		victims[c.pid] = c
+	}
+	for _, c := range cands {
+		if !identityConfirmed(c) {
+			if !*jsonOut {
+				fmt.Printf("  pid %-7d skipped: pid reused since snapshot\n", c.pid)
+			}
+			report.Failed = append(report.Failed, killJSON{
+				Pid: c.pid, Name: c.name, FootprintMB: c.footprint >> 20,
+				Signal: "TERM", Error: "pid gone or reused: identity changed since snapshot",
+			})
+			failed++
+			continue
+		}
 		if err := signalProcess(c.pid, syscall.SIGTERM); err != nil {
 			if !*jsonOut {
 				fmt.Printf("  pid %-7d failed: %v\n", c.pid, err)
@@ -224,6 +243,19 @@ func main() {
 		for i := range report.Killed {
 			k := &report.Killed[i]
 			if k.Signal != "TERM" {
+				continue
+			}
+			// The grace period is exactly when a pid gets recycled: the
+			// victim may have exited on SIGTERM and the number reused by
+			// an innocent process. Re-validate before the probe AND the
+			// KILL — the probe is itself a signal.
+			v, known := victims[k.Pid]
+			if !known || !identityConfirmed(v) {
+				report.Failed = append(report.Failed, killJSON{
+					Pid: k.Pid, Name: k.Name, FootprintMB: k.FootprintMB,
+					Signal: "KILL", Error: "pid gone or reused: identity changed since snapshot",
+				})
+				failed++
 				continue
 			}
 			if signalProcess(k.Pid, 0) != nil {
@@ -299,6 +331,43 @@ type victim struct {
 	idle      time.Duration
 	age       time.Duration
 	cpuTotal  float64
+	// startTime is the snapshot's process-start identity. It is re-checked
+	// against a fresh read immediately before every signal: pids are
+	// recycled, and a signal must land on the process that was judged.
+	startTime time.Time
+}
+
+// identityConfirmed re-reads the victim's identity from the live process
+// table and requires it to still be the process the snapshot described. It
+// gates every signal this binary sends — an unreadable or mismatched
+// identity means the pid is gone or was recycled, and either way the safe
+// action is to not signal.
+func identityConfirmed(v victim) bool {
+	fresh, ok := platform.LookupProcessIdentity(v.pid)
+	return sameProcess(v.startTime, v.exe, fresh, ok)
+}
+
+// sameProcess is the pure decision behind identityConfirmed, factored out
+// so the pid-reuse rule is testable without a live process table.
+//
+// Start time is compared at second granularity: the snapshot stores
+// microseconds from proc_bsdinfo, but two processes born inside the same
+// second are not distinguishable by this tuple, and that residual is
+// documented rather than hidden. The executable path is checked only when
+// both sides carry a real path ("/..." ) — proc_pidpath legitimately fails
+// for some live processes, and a missing path is not evidence of reuse.
+func sameProcess(expectedStart time.Time, expectedExe string, fresh model.ProcessIdentity, ok bool) bool {
+	if !ok || fresh.StartTime.IsZero() {
+		return false
+	}
+	if fresh.StartTime.Unix() != expectedStart.Unix() {
+		return false
+	}
+	if strings.Contains(expectedExe, "/") && strings.Contains(fresh.Executable, "/") &&
+		fresh.Executable != expectedExe {
+		return false
+	}
+	return true
 }
 
 // selectVictims applies every rule in one place, so the policy can be read
@@ -380,6 +449,7 @@ func selectVictimsMode(snap model.ProcessSnapshot, minFootprint int64, extraKeep
 		v := victim{
 			pid: p.Identity.Pid, name: name, exe: exe, footprint: fp,
 			idle: idle, age: time.Duration(age) * time.Second, cpuTotal: cpu,
+			startTime: p.Identity.StartTime,
 		}
 		if ppid := p.Identity.Ppid; ppid > 1 && live[ppid] {
 			if orphansOnly {
@@ -442,6 +512,7 @@ func explicitVictims(snap model.ProcessSnapshot, pids map[int32]bool, extraKeep 
 		out = append(out, victim{
 			pid: pid, name: name, exe: exe, footprint: int64(p.FootprintBytes),
 			idle: idleFrom(cpu, age), age: time.Duration(age) * time.Second, cpuTotal: cpu,
+			startTime: p.Identity.StartTime,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].footprint > out[j].footprint })
