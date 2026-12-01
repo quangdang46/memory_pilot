@@ -1,5 +1,18 @@
 # Memory Pilot
 
+<div align="center">
+  <img src="assets/mempilot_illustration.webp" alt="Memory Pilot — a macOS daemon that relieves memory pressure without killing the work">
+</div>
+
+<div align="center">
+
+![Platform](https://img.shields.io/badge/platform-macOS-blue.svg)
+![Go](https://img.shields.io/badge/Go-1.26-00ADD8.svg)
+![Status](https://img.shields.io/badge/status-working-yellow.svg)
+![License](https://img.shields.io/badge/license-TBD-lightgrey.svg)
+
+</div>
+
 **A macOS daemon that prevents memory exhaustion for long-running coding-agent workloads — without ever killing your work.**
 
 > Status: **working, measured, and honest about what is not proven.**
