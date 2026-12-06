@@ -43,6 +43,13 @@ func Open(dir, name string) (*Ledger, error) {
 	return openWith(dir, name, defaultRotateBytes, defaultKeep)
 }
 
+// OpenWith is Open with caller-chosen rotation: the daemon passes its
+// validated config here, so rotate_bytes/ledger_keep from the config file
+// actually govern the ledger (they were validated, then ignored — bead 85m).
+func OpenWith(dir, name string, rotateBytes int64, keep int) (*Ledger, error) {
+	return openWith(dir, name, rotateBytes, keep)
+}
+
 func openWith(dir, name string, rotate int64, keep int) (*Ledger, error) {
 	// 0700: ledger rows carry process names, exe paths and pids — a usage
 	// fingerprint that does not belong to every local user.
@@ -232,6 +239,15 @@ func (l *Ledger) appendLocked(b []byte) error {
 	}
 	if l.f == nil {
 		return fmt.Errorf("ledger closed")
+	}
+	// In an ongoing failure episode (e.g. ENOSPC), fail fast: retrying via
+	// rotation per Append churns segments — each fresh segment fails the
+	// same write, and prune deletes a good one to make room. The live
+	// daemon burned ledger.0104..0351 this way. `note` already reported
+	// the episode once; it will report the recovery once, when a write
+	// lands again (bead 85m).
+	if l.failing {
+		return fmt.Errorf("ledger unavailable: %w", l.lastErr)
 	}
 	n, err := l.f.Write(append(b, '\n'))
 	l.size += int64(n)

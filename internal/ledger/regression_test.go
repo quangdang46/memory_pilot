@@ -208,6 +208,80 @@ func TestOpenLifecycleAcrossRotations(t *testing.T) {
 	}
 }
 
+// Under sustained ENOSPC the live daemon rotated on every failed Append:
+// each retry created a fresh segment, failed again, and prune deleted a
+// good segment to make room — ledger.0104..0351 in one night. An ongoing
+// failure episode must fail fast without touching the segment set.
+func TestOngoingFailureDoesNotChurnSegments(t *testing.T) {
+	dir := t.TempDir()
+	l, err := openWith(dir, "churn", 1<<20, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if err := l.Append(map[string]int{"i": 0}); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := filepath.Glob(filepath.Join(dir, "churn.*.jsonl"))
+	seqBefore := l.seq
+
+	// Simulate the ENOSPC shape: every write fails AND rotation cannot
+	// create a replacement segment (read-only dir stands in for a full
+	// disk — same code path, errno-agnostic). With only a dead handle the
+	// first append legitimately recovers via rotation; churn needs both.
+	l.f.Close()
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(dir, 0o700)
+
+	var events []string
+	l.OnError(func(e error) { events = append(events, e.Error()) })
+	for i := 1; i <= 5; i++ {
+		if err := l.Append(map[string]int{"i": i}); err == nil {
+			t.Fatalf("append %d succeeded against a dead handle", i)
+		}
+	}
+	if len(events) != 1 {
+		t.Fatalf("failure episode reported %d times in 5 appends, want 1: %v", len(events), events)
+	}
+	if l.seq != seqBefore {
+		t.Fatalf("failing appends rotated: seq %d -> %d", seqBefore, l.seq)
+	}
+	after, _ := filepath.Glob(filepath.Join(dir, "churn.*.jsonl"))
+	if len(after) != len(before) {
+		t.Fatalf("failing appends churned segments: %v -> %v", before, after)
+	}
+}
+
+// The daemon validates rotate_bytes/ledger_keep from config, then used to
+// ignore them (ledger.Open hardcoded the defaults — bead 85m). OpenWith
+// must make both fields govern: rotation at the configured byte cap, and
+// prune at the configured keep count.
+func TestOpenWithHonoursRotateAndKeep(t *testing.T) {
+	dir := t.TempDir()
+	l, err := OpenWith(dir, "cfg", 200, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if l.rotateBytes != 200 || l.keep != 3 {
+		t.Fatalf("OpenWith wired rotate=%d keep=%d, want 200/3", l.rotateBytes, l.keep)
+	}
+	for i := 0; i < 30; i++ {
+		if err := l.Append(map[string]int{"i": i}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files, _ := filepath.Glob(filepath.Join(dir, "cfg.*.jsonl"))
+	if len(files) > 3 {
+		t.Fatalf("keep=3 not honoured: %d segments remain", len(files))
+	}
+	if len(files) < 2 {
+		t.Fatalf("rotate_bytes=200 not honoured: only %d segment(s) after 30 appends", len(files))
+	}
+}
+
 // `status` used to report only the size of the ledger on disk, which stays
 // healthy-looking after every write has started failing. Health must report
 // the write path, not the files.

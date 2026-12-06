@@ -102,7 +102,7 @@ func run(dataRoot, cfgPath string) error {
 		return err
 	}
 	_ = st
-	lg, err := ledger.Open(cfg.DataRoot, "ledger")
+	lg, err := ledger.OpenWith(cfg.DataRoot, "ledger", cfg.Overrides.RotateBytes, cfg.Overrides.LedgerKeep)
 	if err != nil {
 		return err
 	}
