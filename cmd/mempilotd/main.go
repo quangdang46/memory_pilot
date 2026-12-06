@@ -169,7 +169,7 @@ func run(dataRoot, cfgPath string) error {
 		autoReliefKeep = cfg.AutoRelief.Keep
 	}
 	handler := &daemonHandler{lg: lg, mon: mon, dataRoot: cfg.DataRoot, mode: cfg.Mode,
-		pipe: pipe, registry: reg, plat: plat, startedAt: time.Now(),
+		pipe: pipe, registry: reg, plat: plat, startedAt: time.Now(), exec: ex,
 		autoReliefEnabled: autoReliefEnabled, autoReliefKeep: autoReliefKeep,
 		autoReliefOrphansAtWarn: autoReliefOrphansAtWarn,
 		autoReliefAnomalies:     autoReliefAnomalies,
@@ -814,6 +814,7 @@ type daemonHandler struct {
 	mode      string
 	pipe      *pipeline.Pipeline
 	registry  *executor.Registry
+	exec      *executor.Executor
 	plat      platform.Platform
 	startedAt time.Time
 
@@ -933,7 +934,18 @@ func (h *daemonHandler) Handle(ctx context.Context, req ipc.Request) (ipc.Respon
 			"total_relief_mb": r.TotalRelief >> 20, "sufficient": r.Sufficient(),
 			"candidates": len(r.Candidates), "text": text})
 		return ipc.Response{V: ipc.ProtocolVersion, OK: true, Data: raw}, nil
-	case "report", "explain", "policy":
+	case "policy":
+		// "current mode + allowlist" (CLI help). The report/explain scan
+		// below answered with 827 KB of ledger rows — correct evidence,
+		// wrong question, and unusable interactively.
+		var allow []executor.AllowEntry
+		if h.exec != nil {
+			allow = h.exec.Allowlist()
+		}
+		raw, _ := json.Marshal(map[string]any{
+			"mode": h.mode, "allowlist": allow})
+		return ipc.Response{V: ipc.ProtocolVersion, OK: true, Data: raw}, nil
+	case "report", "explain":
 		recs, err := h.lg.ReadAll()
 		if err != nil {
 			return ipc.Response{V: ipc.ProtocolVersion, Error: err.Error()}, nil

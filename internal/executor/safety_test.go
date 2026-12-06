@@ -143,3 +143,29 @@ func TestRegistryReapsDeadPids(t *testing.T) {
 		t.Error("live pid with matching identity was reaped")
 	}
 }
+
+// `mempilot policy` must show the sealed allowlist with breaker state —
+// the surface that was returning 827 KB of ledger rows instead.
+func TestAllowlistReportsSealedKinds(t *testing.T) {
+	ex := New(guard(policy.ModeCanary))
+	entries := ex.Allowlist()
+	want := []string{"trim_own_buffers", "rotate_own_ledger", "emit_advisory", "defer_launch", "stop_owned_child"}
+	if len(entries) != len(want) {
+		t.Fatalf("allowlist has %d entries, want %d: %+v", len(entries), len(want), entries)
+	}
+	for i, w := range want {
+		if entries[i].Kind != w {
+			t.Errorf("entry %d = %q, want %q", i, entries[i].Kind, w)
+		}
+		if entries[i].State != "allowed" {
+			t.Errorf("entry %q state = %q, want allowed (fresh executor)", w, entries[i].State)
+		}
+	}
+	// A kind whose breaker tripped must read broken, not allowed.
+	ex.res.fails[model.ActionTrimOwnBuffers] = 3
+	for _, e := range ex.Allowlist() {
+		if e.Kind == "trim_own_buffers" && e.State != "broken (3+ consecutive failures)" {
+			t.Errorf("tripped kind state = %q, want broken", e.State)
+		}
+	}
+}

@@ -49,7 +49,11 @@ func main() {
 		forecastLine(args)
 	case "relief":
 		reliefLine(args)
-	case "explain", "doctor", "policy":
+	case "doctor":
+		doctor(args)
+	case "policy":
+		policy(args)
+	case "explain":
 		callAndPrint(cmd, args)
 	case "service":
 		service(args)
@@ -439,6 +443,57 @@ func strOf(v any) string {
 func floatOf(v any) float64 {
 	f, _ := v.(float64)
 	return f
+}
+
+// doctor prints the daemon's problem list, or says plainly that there is
+// none. The raw daemon payload is a JSON array that is null when empty —
+// printing "null" with exit 0 told the owner nothing about whether the
+// install is healthy.
+func doctor(args []string) {
+	raw := fetch("doctor")
+	if hasFlag(args, "--json") {
+		printRaw(raw)
+		return
+	}
+	var probs []string
+	if err := json.Unmarshal(raw, &probs); err != nil {
+		fmt.Fprintln(os.Stderr, "mempilot: doctor probe unreadable:", err)
+		os.Exit(exitGeneral)
+	}
+	if len(probs) == 0 {
+		fmt.Println("all checks passed: LaunchAgent loaded, ledger files present, ledger writes healthy")
+		return
+	}
+	fmt.Printf("%d problem(s):\n", len(probs))
+	for _, p := range probs {
+		fmt.Println(" -", p)
+	}
+	os.Exit(exitGeneral)
+}
+
+// policy prints the daemon's mode and executor allowlist — what it may do,
+// and which kinds a tripped breaker would refuse.
+func policy(args []string) {
+	raw := fetch("policy")
+	if hasFlag(args, "--json") {
+		printRaw(raw)
+		return
+	}
+	var d struct {
+		Mode      string `json:"mode"`
+		Allowlist []struct {
+			Kind  string `json:"kind"`
+			State string `json:"state"`
+		} `json:"allowlist"`
+	}
+	if err := json.Unmarshal(raw, &d); err != nil {
+		fmt.Fprintln(os.Stderr, "mempilot: policy probe unreadable:", err)
+		os.Exit(exitGeneral)
+	}
+	fmt.Printf("mode: %s\n\nexecutor allowlist:\n", d.Mode)
+	for _, a := range d.Allowlist {
+		fmt.Printf("  %-18s %s\n", a.Kind, a.State)
+	}
 }
 
 func callAndPrint(op string, _ []string) {

@@ -299,6 +299,35 @@ func (e *Executor) Execute(ctx context.Context, d Decision) model.ActionResult {
 	return ar
 }
 
+// Allowlist returns one entry per sealed action kind, in the closed order
+// the Executor dispatches on. It is policy surface, not state: a kind with a
+// tripped breaker reads "broken" so `mempilot policy` shows what would be
+// refused, not merely what is permitted in principle (SI-2).
+func (e *Executor) Allowlist() []AllowEntry {
+	kinds := []model.ActionKind{
+		model.ActionTrimOwnBuffers,
+		model.ActionRotateOwnLedger,
+		model.ActionEmitAdvisory,
+		model.ActionDeferLaunch,
+		model.ActionStopOwned,
+	}
+	out := make([]AllowEntry, 0, len(kinds))
+	for _, k := range kinds {
+		st := "allowed"
+		if e.Broken(k) {
+			st = "broken (3+ consecutive failures)"
+		}
+		out = append(out, AllowEntry{Kind: string(k), State: st})
+	}
+	return out
+}
+
+// AllowEntry is one row of the executor allowlist as reported by `policy`.
+type AllowEntry struct {
+	Kind  string `json:"kind"`
+	State string `json:"state"`
+}
+
 // Breaker: after 3 consecutive failures the kind is broken for the session.
 func (e *Executor) Broken(k model.ActionKind) bool {
 	e.res.mu.Lock()
