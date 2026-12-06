@@ -198,7 +198,7 @@ func (f *Forecaster) Update(s Sample) Out {
 		// rule let tte=-1 ("no crossing in horizon") report actionable:true
 		// with lower bound 0, which reads as "pressure is about to happen"
 		// when the opposite is true.
-		out.TteS >= 0 &&
+		out.TteS > 0 &&
 		(!out.Calibrated || out.LowerBoundS > 0) && conf >= 0.5
 	return out
 }

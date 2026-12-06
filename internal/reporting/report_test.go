@@ -32,8 +32,19 @@ func TestGoldenForecast(t *testing.T) {
 		t.Errorf("golden forecast mismatch: %s", got)
 	}
 	warming := RenderForecast(ForecastLine{TteS: -1, Confidence: 0.2})
-	if !strings.Contains(warming, "warming up (not actionable)") {
+	if !strings.Contains(warming, "uncalibrated (conformal warmup)") {
 		t.Errorf("warming language wrong: %s", warming)
+	}
+	// tte==0 (at/below the critical free threshold) is a state, not an ETA;
+	// printing "ETA 0s" here was the lie users saw on a machine permanently
+	// below the free floor (live ledger: 3,347 rows of actionable tte=0).
+	atFloor := RenderForecast(ForecastLine{TteS: 0, Confidence: 0.99})
+	if !strings.Contains(atFloor, "at/below critical free threshold") || strings.Contains(atFloor, "ETA") {
+		t.Errorf("at-floor language wrong: %s", atFloor)
+	}
+	uncali := RenderForecast(ForecastLine{TteS: 60, Confidence: 0.9, Calibrated: false, Actionable: true})
+	if !strings.Contains(uncali, "uncalibrated but actionable") || strings.Contains(uncali, "lower bound") {
+		t.Errorf("uncalibrated-actionable language wrong: %s", uncali)
 	}
 }
 

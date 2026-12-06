@@ -46,12 +46,20 @@ func RenderForecast(f ForecastLine) string {
 	switch {
 	case f.TteS < 0:
 		tte = "no crossing within horizon"
+	case f.TteS == 0:
+		// An ETA of zero is a claim the threshold crossing is now; printing
+		// "ETA 0s" next to "warming up" told the owner the forecast was both
+		// immediate and uncalibrated while the machine sat below the free
+		// threshold for hours. at/below is a state, not a prediction.
+		tte = "at/below critical free threshold"
 	default:
 		tte = fmt.Sprintf("ETA %s", time.Duration(f.TteS*float64(time.Second)).Round(time.Second))
 	}
-	trust := "warming up (not actionable)"
-	if f.Calibrated && f.Actionable {
+	trust := "uncalibrated (conformal warmup)"
+	if f.Actionable && f.Calibrated {
 		trust = fmt.Sprintf("calibrated, lower bound %s", time.Duration(f.LowerS*float64(time.Second)).Round(time.Second))
+	} else if f.Actionable {
+		trust = "uncalibrated but actionable"
 	} else if f.Calibrated {
 		trust = "calibrated but not actionable"
 	}

@@ -98,3 +98,22 @@ func TestScorecard(t *testing.T) {
 		t.Errorf("FAR=%v want 50 (intervened excluded)", f.far())
 	}
 }
+
+// At/below threshold (tte==0) is a state, not a prediction. The old rule
+// reported it actionable with confidence ~0.99 for hours on a machine whose
+// free pages sit permanently below the 2% floor, which policy read as
+// "forecast says act now" while the estimator independently said Normal.
+func TestNotActionableAtFloor(t *testing.T) {
+	f := New(1 << 30)
+	var out Out
+	for i := 0; i < 10; i++ {
+		// Headroom below threshold and falling: tte must sit at 0, never actionable.
+		out = f.Update(Sample{MonotonicMs: int64(i * 5000), HeadroomBytes: float64(1<<29 - i*(1<<24))})
+	}
+	if out.TteS != 0 {
+		t.Fatalf("expected tte 0 at/below floor, got %v", out.TteS)
+	}
+	if out.Actionable {
+		t.Fatal("tte==0 (at floor) must not be actionable — it is a state, not a forecast")
+	}
+}
