@@ -1,6 +1,8 @@
 package main
 
 import (
+	"errors"
+	"syscall"
 	"testing"
 	"time"
 
@@ -346,6 +348,67 @@ func TestVictimsCarryStartTime(t *testing.T) {
 		if v.startTime.IsZero() {
 			t.Fatal("explicit victim has no start time; signal-time revalidation impossible")
 		}
+	}
+}
+
+// Bead wpp, observed in the live ledger 2026-12-08: pid 24324 appeared in
+// BOTH killed (Signal TERM) and failed ("pid gone or reused") on the same
+// auto_relief row. The victim exited on SIGTERM during the escalate
+// grace; the identity re-check then failed, and the old code appended a
+// KILL failure for a process that had died exactly as intended. A pid
+// must land in exactly one list, and a TERM-killed victim whose identity
+// is gone after grace is a success, annotated — not a failure.
+func TestEscalationDoesNotDoubleReportTermVictim(t *testing.T) {
+	v := victim{pid: 24324, name: "python3.13", exe: "/opt/python3.13", footprint: 88 << 20}
+	identityCalls := 0
+	identityOK := func(victim) bool {
+		identityCalls++
+		return identityCalls == 1 // confirmed at TERM time, gone/recycled by escalation
+	}
+	signal := func(pid int32, sig syscall.Signal) error { return nil }
+
+	killed, failed, nK, nF := terminateCandidates([]victim{v}, identityOK, signal, true)
+	if nK != 1 || nF != 0 || len(killed) != 1 || len(failed) != 0 {
+		t.Fatalf("after TERM: killed=%+v failed=%+v nk=%d nf=%d", killed, failed, nK, nF)
+	}
+	victims := map[int32]victim{v.pid: v}
+	killed, failed, nF = escalateSurvivors(killed, victims, identityOK, signal, time.Second, true, failed, nF)
+	if nF != 0 || len(failed) != 0 {
+		t.Fatalf("TERM victim double-reported as failed: %+v", failed)
+	}
+	if killed[0].Signal != "TERM (exited during grace)" {
+		t.Fatalf("killed signal = %q, want TERM (exited during grace)", killed[0].Signal)
+	}
+}
+
+// The other escalation branches: a survivor that takes SIGKILL and dies is
+// a KILL success; one still alive afterwards is a real failure and must
+// move lists, never sit in both.
+func TestEscalationBranches(t *testing.T) {
+	v := victim{pid: 100, name: "node", exe: "/usr/local/bin/node", footprint: 300 << 20}
+	victims := map[int32]victim{v.pid: v}
+	always := func(victim) bool { return true }
+
+	// Dies on KILL: probe(0) ok -> KILL ok -> verify probe fails (gone).
+	seq := []error{nil, nil, errors.New("no such process")}
+	i := 0
+	sigOK := func(int32, syscall.Signal) error { e := seq[i]; i++; return e }
+	killed := []killJSON{{Pid: 100, Name: "node", FootprintMB: 300, Signal: "TERM"}}
+	killed, failed, nF := escalateSurvivors(killed, victims, always, sigOK, time.Second, true, nil, 0)
+	if nF != 0 || len(failed) != 0 || len(killed) != 1 || killed[0].Signal != "KILL" {
+		t.Fatalf("KILL success misreported: killed=%+v failed=%+v nf=%d", killed, failed, nF)
+	}
+
+	// Immortal: probe keeps succeeding after SIGKILL -> one failed row,
+	// zero killed rows for the pid.
+	alive := func(int32, syscall.Signal) error { return nil }
+	killed = []killJSON{{Pid: 100, Name: "node", FootprintMB: 300, Signal: "TERM"}}
+	killed, failed, nF = escalateSurvivors(killed, victims, always, alive, time.Second, true, nil, 0)
+	if nF != 1 || len(failed) != 1 || len(killed) != 0 {
+		t.Fatalf("unkillable survivor misreported: killed=%+v failed=%+v nf=%d", killed, failed, nF)
+	}
+	if failed[0].Signal != "KILL" {
+		t.Fatalf("failed signal = %q, want KILL", failed[0].Signal)
 	}
 }
 

@@ -202,7 +202,6 @@ func main() {
 		return
 	}
 
-	var killed, failed int
 	// Victims by pid, for the signal-time identity re-check. Between the
 	// scan and each signal a victim may exit and its pid be recycled by an
 	// unrelated process; the re-check is what keeps the signal on the
@@ -211,71 +210,14 @@ func main() {
 	for _, c := range cands {
 		victims[c.pid] = c
 	}
-	for _, c := range cands {
-		if !identityConfirmed(c) {
-			if !*jsonOut {
-				fmt.Printf("  pid %-7d skipped: pid reused since snapshot\n", c.pid)
-			}
-			report.Failed = append(report.Failed, killJSON{
-				Pid: c.pid, Name: c.name, FootprintMB: c.footprint >> 20,
-				Signal: "TERM", Error: "pid gone or reused: identity changed since snapshot",
-			})
-			failed++
-			continue
-		}
-		if err := signalProcess(c.pid, syscall.SIGTERM); err != nil {
-			if !*jsonOut {
-				fmt.Printf("  pid %-7d failed: %v\n", c.pid, err)
-			}
-			report.Failed = append(report.Failed, killJSON{
-				Pid: c.pid, Name: c.name, FootprintMB: c.footprint >> 20,
-				Signal: "TERM", Error: err.Error(),
-			})
-			failed++
-			continue
-		}
-		if !*jsonOut {
-			fmt.Printf("  pid %-7d SIGTERM sent\n", c.pid)
-		}
-		report.Killed = append(report.Killed, killJSON{
-			Pid: c.pid, Name: c.name, FootprintMB: c.footprint >> 20, Signal: "TERM",
-		})
-		killed++
-	}
+	var killed, failed int
+	report.Killed, report.Failed, killed, failed = terminateCandidates(cands, identityConfirmed, signalProcess, *jsonOut)
 	if *escalateAfter > 0 && len(report.Killed) > 0 {
 		// A process that ignores SIGTERM still holds its memory. Give it a
 		// bounded grace, then finish the job — an orphaned idle process has
 		// no state worth preserving, which is the whole reason it qualified.
 		time.Sleep(*escalateAfter)
-		for i := range report.Killed {
-			k := &report.Killed[i]
-			if k.Signal != "TERM" {
-				continue
-			}
-			// The grace period is exactly when a pid gets recycled: the
-			// victim may have exited on SIGTERM and the number reused by
-			// an innocent process. Re-validate before the probe AND the
-			// KILL — the probe is itself a signal.
-			v, known := victims[k.Pid]
-			if !known || !identityConfirmed(v) {
-				report.Failed = append(report.Failed, killJSON{
-					Pid: k.Pid, Name: k.Name, FootprintMB: k.FootprintMB,
-					Signal: "KILL", Error: "pid gone or reused: identity changed since snapshot",
-				})
-				failed++
-				continue
-			}
-			if signalProcess(k.Pid, 0) != nil {
-				continue // already gone
-			}
-			if signalProcess(k.Pid, syscall.SIGKILL) != nil {
-				continue
-			}
-			k.Signal = "KILL"
-			if !*jsonOut {
-				fmt.Printf("  pid %-7d SIGKILL after %s grace\n", k.Pid, escalateAfter)
-			}
-		}
+		report.Killed, report.Failed, failed = escalateSurvivors(report.Killed, victims, identityConfirmed, signalProcess, *escalateAfter, *jsonOut, report.Failed, failed)
 	}
 	if *jsonOut {
 		printJSON(report)
@@ -320,6 +262,114 @@ func printJSON(r mpguardReport) {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	_ = enc.Encode(r)
+}
+
+// terminateCandidates sends SIGTERM to every candidate whose identity
+// still matches the snapshot. identityOK and signal are injected so the
+// reporting rules are testable without a live process table; in
+// production they are identityConfirmed and signalProcess (the single
+// audited kill call site, ST-1). A candidate lands in exactly one of
+// killed/failed — never both.
+func terminateCandidates(cands []victim, identityOK func(victim) bool, signal func(int32, syscall.Signal) error, jsonOut bool) (killed, failed []killJSON, nKilled, nFailed int) {
+	for _, c := range cands {
+		mb := c.footprint >> 20
+		if !identityOK(c) {
+			if !jsonOut {
+				fmt.Printf("  pid %-7d skipped: pid reused since snapshot\n", c.pid)
+			}
+			failed = append(failed, killJSON{
+				Pid: c.pid, Name: c.name, FootprintMB: mb,
+				Signal: "TERM", Error: "pid gone or reused: identity changed since snapshot",
+			})
+			nFailed++
+			continue
+		}
+		if err := signal(c.pid, syscall.SIGTERM); err != nil {
+			if !jsonOut {
+				fmt.Printf("  pid %-7d failed: %v\n", c.pid, err)
+			}
+			failed = append(failed, killJSON{
+				Pid: c.pid, Name: c.name, FootprintMB: mb,
+				Signal: "TERM", Error: err.Error(),
+			})
+			nFailed++
+			continue
+		}
+		if !jsonOut {
+			fmt.Printf("  pid %-7d SIGTERM sent\n", c.pid)
+		}
+		killed = append(killed, killJSON{Pid: c.pid, Name: c.name, FootprintMB: mb, Signal: "TERM"})
+		nKilled++
+	}
+	return killed, failed, nKilled, nFailed
+}
+
+// escalateSurvivors finishes TERM survivors with SIGKILL after the grace
+// period. Identity is re-validated before the sig-0 probe AND the KILL —
+// the probe is itself a signal.
+//
+// Reporting rules (bead wpp: the live ledger showed the same pid in both
+// killed and failed):
+//
+//   - identity lost after a successful TERM ⇒ the victim exited during
+//     grace, likely on SIGTERM, and the pid may now belong to someone
+//     else. That is the intended outcome, not a failure: the killed row
+//     is annotated and NOTHING is appended to failed.
+//   - identity intact and process gone ⇒ same: exited on TERM.
+//   - identity intact, still alive, KILL sent ⇒ killed.Signal = "KILL".
+//   - KILL sent but the process is STILL alive afterwards ⇒ genuinely
+//     failed; appended once and the killed row dropped, so a pid never
+//     appears in both lists.
+//
+// Returns the surviving killed rows as a fresh slice — callers must use
+// it instead of the input (mutating the input via append-truncate left
+// the caller's slice header seeing a duplicated tail element).
+func escalateSurvivors(killed []killJSON, victims map[int32]victim, identityOK func(victim) bool, signal func(int32, syscall.Signal) error, grace time.Duration, jsonOut bool, failed []killJSON, nFailed int) (kept []killJSON, outFailed []killJSON, outNFailed int) {
+	for _, k := range killed {
+		if k.Signal != "TERM" {
+			kept = append(kept, k)
+			continue
+		}
+		v, known := victims[k.Pid]
+		if !known || !identityOK(v) {
+			k.Signal = "TERM (exited during grace)"
+			kept = append(kept, k)
+			continue
+		}
+		if signal(k.Pid, 0) != nil {
+			k.Signal = "TERM (exited during grace)"
+			kept = append(kept, k)
+			continue // already gone
+		}
+		if err := signal(k.Pid, syscall.SIGKILL); err != nil {
+			// Could not deliver the finishing signal — the TERM may
+			// still work. Keep the row in killed as TERM; do not claim
+			// a KILL that was never sent, and do not double-report.
+			if !jsonOut {
+				fmt.Printf("  pid %-7d SIGKILL failed: %v\n", k.Pid, err)
+			}
+			kept = append(kept, k)
+			continue
+		}
+		k.Signal = "KILL"
+		if !jsonOut {
+			fmt.Printf("  pid %-7d SIGKILL after %s grace\n", k.Pid, grace)
+		}
+		// SIGKILL cannot be caught, but claiming "killed" without
+		// checking is exactly the false-success SI-5 forbids: verify
+		// the process is actually gone — or the pid is no longer the
+		// victim's (recycled), which also means the victim is gone.
+		if signal(k.Pid, 0) == nil && identityOK(v) {
+			failed = append(failed, killJSON{
+				Pid: k.Pid, Name: k.Name, FootprintMB: k.FootprintMB,
+				Signal: "KILL", Error: "process still alive after SIGKILL",
+			})
+			nFailed++
+			continue // dropped from kept: exactly one list per pid
+		}
+		kept = append(kept, k)
+	}
+	return kept, failed, nFailed
 }
 
 // signalProcess is the ONLY call site in this binary that can signal a
