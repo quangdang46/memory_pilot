@@ -36,9 +36,14 @@ type rusageV4 struct {
 	_                           [21]uint64
 }
 
-// selfRSSBytes returns the daemon's own phys_footprint. ok=false means the
-// measurement FAILED (symbols unresolved, syscall error) — it is NOT a
-// zero-footprint reading, and callers must not treat it as one (SI-4).
+// selfRSSBytes returns the daemon's own resident size (what `ps` reports
+// as RSS). PhysFootprint was used before bead wpp: it counts compressed
+// and swapped pages the kernel charges to the process, so status showed
+// ~83MB for a daemon occupying 22MB resident — the budget thresholds in
+// monitor.go are RSS budgets, so the measurement must be resident bytes.
+// ok=false means the measurement FAILED (symbols unresolved, syscall
+// error) — it is NOT a zero reading, and callers must not treat it as
+// one (SI-4).
 func selfRSSBytes() (uint64, bool) {
 	ensureLoaded()
 	if addrProcPidRusage == 0 {
@@ -49,7 +54,7 @@ func selfRSSBytes() (uint64, bool) {
 	if r != 0 {
 		return 0, false
 	}
-	return ru.PhysFootprint, true
+	return ru.ResidentSize, true
 }
 
 func selfCPURusage() (user, sys float64) {
