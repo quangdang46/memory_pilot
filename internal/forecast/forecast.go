@@ -4,12 +4,34 @@
 package forecast
 
 import (
+	"encoding/json"
+	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"sort"
 	"time"
 
 	"memory_pilot/internal/model"
 )
+
+const calibrationStateFile = "forecast-calibration-v1.json"
+
+// CalibrationState is the minimal durable conformal scorecard. Persisting
+// every score would turn the ledger/state into a second forecast history;
+// persisting alpha/elog/counters plus the bounded score window preserves
+// calibration across daemon restarts (scores capped at CfgWindow).
+type CalibrationState struct {
+	Version       int       `json:"version"`
+	Alpha         float64   `json:"alpha"`
+	Elog          float64   `json:"elog"`
+	Scores        []float64 `json:"scores"`
+	Realized      int       `json:"realized"`
+	Intervened    int       `json:"intervened"`
+	FalseAlarms   int       `json:"false_alarms"`
+	Inactive      int       `json:"inactive"`
+	ThresholdByte float64   `json:"threshold_bytes,omitempty"`
+}
 
 // Constants (forecasting.md §2; sbh-adopted starting points).
 const (
@@ -105,6 +127,168 @@ func New(thresholdBytes float64) *Forecaster {
 	return &Forecaster{thresholdBytes: thresholdBytes, alpha: 1 - CfgCoverageTarget, prevTte: -1}
 }
 
+// RestoreCalibration loads durable conformal state saved by a previous
+// daemon process. It is deliberately fail-soft at the format layer and
+// fail-loud at the caller layer: missing file is a fresh start; a present
+// but unreadable/corrupt file is reported so the daemon can log it rather
+// than silently pretend calibration was never earned.
+func (f *Forecaster) RestoreCalibration(dir string) error {
+	state, err := LoadCalibrationState(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	f.ApplyCalibrationState(state)
+	return nil
+}
+
+// ApplyCalibrationState installs previously persisted calibration state.
+// Threshold mismatch is ignored for scores/alpha: headroom threshold can
+// legitimately change with RAM/config, while relative nonconformity
+// scores remain a memory of forecast quality, not a threshold identity.
+func (f *Forecaster) ApplyCalibrationState(state CalibrationState) {
+	if state.Version != 1 {
+		return
+	}
+	if !math.IsNaN(state.Alpha) && !math.IsInf(state.Alpha, 0) {
+		f.alpha = clamp(state.Alpha, -0.5, 1)
+	}
+	if !math.IsNaN(state.Elog) && !math.IsInf(state.Elog, 0) {
+		f.elog = clamp(state.Elog, EprocMin, EprocMax)
+	}
+	f.scores = f.scores[:0]
+	for _, s := range state.Scores {
+		if math.IsNaN(s) || math.IsInf(s, 0) {
+			continue
+		}
+		f.scores = append(f.scores, resolved{score: clamp(s, 0, 1)})
+	}
+	f.trimScores()
+	f.realized = maxInt(state.Realized, 0)
+	f.intervened = maxInt(state.Intervened, 0)
+	f.falseAlarms = maxInt(state.FalseAlarms, 0)
+	f.inactive = maxInt(state.Inactive, 0)
+	// Pending forecasts are runtime-only: after restart their monotonic
+	// deadline is meaningless, so they are discarded by construction.
+	f.pending = nil
+}
+
+// CalibrationState returns a copy of the durable calibration state.
+func (f *Forecaster) CalibrationState() CalibrationState {
+	state := CalibrationState{
+		Version: 1, Alpha: f.alpha, Elog: f.elog,
+		Scores:   make([]float64, 0, len(f.scores)),
+		Realized: f.realized, Intervened: f.intervened,
+		FalseAlarms: f.falseAlarms, Inactive: f.inactive,
+		ThresholdByte: f.thresholdBytes,
+	}
+	for _, s := range f.scores {
+		state.Scores = append(state.Scores, s.score)
+	}
+	return state
+}
+
+// SaveCalibration persists CalibrationState atomically (tmp + rename in
+// the same directory). Directory must already be the daemon data root.
+func (f *Forecaster) SaveCalibration(dir string) error {
+	return SaveCalibrationState(dir, f.CalibrationState())
+}
+
+func (f *Forecaster) trimScores() {
+	if len(f.scores) > CfgWindow {
+		f.scores = append([]resolved(nil), f.scores[len(f.scores)-CfgWindow:]...)
+	}
+}
+
+func (f *Forecaster) addScore(score float64) {
+	f.scores = append(f.scores, resolved{score: clamp(score, 0, 1)})
+	f.trimScores()
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+// DiscardPendingIfRecovered invalidates a pending forecast when pressure
+// has recovered before its predicted crossing. This is the lifecycle hook
+// the audit found unwired: without it, a recovered pending blocks new
+// enrollment (and calibrated status) for up to HorizonCapS.
+func (f *Forecaster) DiscardPendingIfRecovered(headroomBytes float64) bool {
+	if f.pending == nil {
+		return false
+	}
+	if headroomBytes > f.thresholdBytes {
+		f.DiscardPending()
+		return true
+	}
+	return false
+}
+
+// LoadCalibrationState reads the durable calibration state from dir.
+// Missing file returns an os.IsNotExist error (fresh start is valid).
+func LoadCalibrationState(dir string) (CalibrationState, error) {
+	b, err := os.ReadFile(filepath.Join(dir, calibrationStateFile))
+	if err != nil {
+		return CalibrationState{}, err
+	}
+	var state CalibrationState
+	if err := json.Unmarshal(b, &state); err != nil {
+		return CalibrationState{}, fmt.Errorf("parse %s: %w", calibrationStateFile, err)
+	}
+	if state.Version != 0 && state.Version != 1 {
+		return CalibrationState{}, fmt.Errorf("parse %s: unsupported version %d", calibrationStateFile, state.Version)
+	}
+	if state.Version == 0 {
+		state.Version = 1
+	}
+	return state, nil
+}
+
+// SaveCalibrationState writes state atomically via tmp+rename. The target
+// directory is the daemon's own data root (0700, same-uid), so a plain
+// rename within it cannot cross filesystems or leak to other users.
+func SaveCalibrationState(dir string, state CalibrationState) error {
+	if state.Version == 0 {
+		state.Version = 1
+	}
+	if state.Scores == nil {
+		state.Scores = []float64{}
+	}
+	if len(state.Scores) > CfgWindow {
+		state.Scores = state.Scores[len(state.Scores)-CfgWindow:]
+	}
+	b, err := json.Marshal(state)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".forecast-calibration-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(b); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpName, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, filepath.Join(dir, calibrationStateFile))
+}
+
 func clamp(v, lo, hi float64) float64 { return math.Max(lo, math.Min(hi, v)) }
 
 // Update advances one sample; threshold crossing is forecast on headroom.
@@ -175,8 +359,11 @@ func (f *Forecaster) Update(s Sample) Out {
 	// conformal enrollment: resolve pending, enroll new (only when crossing imminent).
 	// Require TteS > 0: at-floor episodes (TteS==0) resolve to a perfect 0
 	// score each tick, completing warmup on floor-sitting instead of
-	// predicted crossings.
+	// predicted crossings. Recovery first: if headroom is back above the
+	// floor, a pending prediction was never tested and must not block
+	// enrollment/calibration for up to HorizonCapS.
 	f.resolvePending(s, out)
+	f.DiscardPendingIfRecovered(s.HeadroomBytes)
 	if out.TteS > 0 && out.TteS <= HorizonCapS && !out.FallbackActive {
 		f.enroll(out.TteS, s.MonotonicMs/1000)
 	}
@@ -308,7 +495,7 @@ func (f *Forecaster) resolvePending(s Sample, out Out) {
 	if actualCrossed {
 		// predicted tte vs actual: score = relative overestimate
 		score := clamp((f.pending.tteS-age)/math.Max(f.pending.tteS, 1), 0, 1)
-		f.scores = append(f.scores, resolved{score: score})
+		f.addScore(score)
 		if age < f.pending.tteS*(1-0.3) {
 			f.bumpEproc(true, 1.0) // under-predicted badly? actual came early ⇒ bad
 			f.falseAlarms = 0
@@ -321,12 +508,12 @@ func (f *Forecaster) resolvePending(s Sample, out Out) {
 		f.pending = nil
 	} else if age >= HorizonCapS {
 		// censored resolution: score 0 (true time ≥ prediction)
-		f.scores = append(f.scores, resolved{score: 0})
+		f.addScore(0)
 		f.bumpEproc(false, 0)
 		f.inactive++
 		f.pending = nil
 	}
-	// discard-on-recovery is handled by policy via DiscardPending
+	// Recovery discard is handled in Update via DiscardPendingIfRecovered.
 }
 
 // DiscardPending invalidates a forecast never tested because the system recovered.

@@ -16,6 +16,11 @@
 #                               constant): a stale socket from a crashed instance
 #                               blocks rebinding forever (audit 2026-12-09).
 #                               Only that constant path may be removed.
+#   internal/forecast/forecast.go atomic calibration-state save only:
+#                               CreateTemp inside the supplied daemon data
+#                               root, deferred Remove of that temp name after
+#                               rename, and Rename(tmp, calibrationStateFile)
+#                               inside the same dir. No other paths.
 #
 # Anything else is a violation and must be argued for in review, not added
 # quietly. This gate exists because "clean up a little" is exactly how a memory
@@ -44,9 +49,25 @@ allowed_file() {
     internal/supervisor/supervisor.go) return 0 ;;
     internal/store/store.go) return 0 ;;
     cmd/mempilot-purger/main.go) return 0 ;;
+    internal/forecast/forecast.go) return 0 ;;
     *) return 1 ;;
   esac
 }
+
+# Forecast allowance is the atomic calibration save and nothing else: every
+# Remove must name the CreateTemp temp path, and the only Rename destination
+# must be the calibration state file inside the supplied dir.
+if grep -qE 'os\.RemoveAll\(' internal/forecast/forecast.go 2>/dev/null; then
+  echo "ST-13 VIOLATION: RemoveAll in forecast"; viol=1
+fi
+bad=$(grep -nE 'os\.Remove\(' internal/forecast/forecast.go 2>/dev/null | grep -v 'os\.Remove(tmpName)' || true)
+if [ -n "$bad" ]; then
+  echo "ST-13 VIOLATION: forecast removal outside its temp file:"; echo "  $bad"; viol=1
+fi
+bad=$(grep -nE 'os\.Rename\(' internal/forecast/forecast.go 2>/dev/null | grep -v 'os\.Rename(tmpName, filepath.Join(dir, calibrationStateFile))' || true)
+if [ -n "$bad" ]; then
+  echo "ST-13 VIOLATION: forecast rename outside calibrationStateFile:"; echo "  $bad"; viol=1
+fi
 
 # The purger allowance is exactly one constant path: every removal in that
 # file must name socketPath and nothing else (no RemoveAll, no variables).

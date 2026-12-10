@@ -127,6 +127,9 @@ func run(dataRoot, cfgPath string) error {
 
 	est := pressure.New()
 	fc := forecast.New(criticalFreeBytes(plat))
+	if err := fc.RestoreCalibration(cfg.DataRoot); err != nil {
+		fmt.Fprintf(os.Stderr, "mempilotd: forecast calibration restore: %v (starting uncalibrated)\n", err)
+	}
 	eng := policy.NewEngine(policy.Mode(cfg.Mode))
 	reg := executor.NewRegistry()
 	guard := &executor.ActionGuard{
@@ -315,9 +318,16 @@ func (h *daemonHandler) runPipeline(est *pressure.Estimator, fc *forecast.Foreca
 		HeadroomBytes:   float64(s.FreePages) * float64(s.PageBytes),
 		CompressorPages: float64(s.CompressorPages),
 	})
+	// Calibration is earned evidence, not a process-lifetime accident:
+	// persist the bounded scorecard so a restart does not silently reset
+	// warmup, and record calibrated in every decision row so the ledger
+	// itself can answer whether forecasts were ever trustworthy.
+	if err := fc.SaveCalibration(h.dataRoot); err != nil {
+		fmt.Fprintf(os.Stderr, "mempilotd: forecast calibration save: %v\n", err)
+	}
 	lg.Append(map[string]any{"kind": "decision", "at": s.At,
 		"state": st.State, "provenance": st.Provenance, "score": st.Score,
-		"tte_s": fo.TteS, "confidence": fo.Confidence, "actionable": fo.Actionable})
+		"tte_s": fo.TteS, "confidence": fo.Confidence, "calibrated": fo.Calibrated, "actionable": fo.Actionable})
 	h.mu.Lock()
 	h.lastState, h.lastProvenance, h.lastScore = string(st.State), st.Provenance, st.Score
 	h.lastLevel = int(s.KernelLevel)

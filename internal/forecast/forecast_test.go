@@ -2,6 +2,8 @@ package forecast
 
 import (
 	"math"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -96,6 +98,72 @@ func TestScorecard(t *testing.T) {
 	f.Scorecard("false_alarm")
 	if f.far() != 50 {
 		t.Errorf("FAR=%v want 50 (intervened excluded)", f.far())
+	}
+}
+
+// Calibration must survive a daemon restart and must be capped at the
+// conformal window. A pending forecast is runtime-only and is discarded
+// when headroom recovers, instead of blocking calibration for hours.
+func TestCalibrationPersistenceAndRecoveryDiscard(t *testing.T) {
+	dir := t.TempDir()
+	f := New(100)
+	for i := 0; i < CfgWindow+25; i++ {
+		f.addScore(float64(i%10) / 10)
+	}
+	f.alpha = 0.222
+	f.elog = -1.25
+	f.realized, f.intervened, f.falseAlarms, f.inactive = 11, 2, 3, 4
+	if err := f.SaveCalibration(dir); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := os.Stat(filepath.Join(dir, calibrationStateFile)); st == nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("state file mode = %v, want 0600", st.Mode().Perm())
+	}
+	g := New(999) // threshold may differ after restart; calibration still applies
+	if err := g.RestoreCalibration(dir); err != nil {
+		t.Fatal(err)
+	}
+	if len(g.scores) != CfgWindow || g.alpha != 0.222 || g.elog != -1.25 {
+		t.Fatalf("restored scores=%d alpha=%v elog=%v", len(g.scores), g.alpha, g.elog)
+	}
+	if g.realized != 11 || g.intervened != 2 || g.falseAlarms != 3 || g.inactive != 4 {
+		t.Fatalf("counters not restored: %+v", g.CalibrationState())
+	}
+
+	// Missing file is a clean fresh start, not an error to the daemon.
+	if err := New(100).RestoreCalibration(t.TempDir()); err != nil {
+		t.Fatalf("missing calibration file should be fresh start: %v", err)
+	}
+	// Corrupt present file is reported (daemon logs and starts uncalibrated).
+	bad := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bad, calibrationStateFile), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := New(100).RestoreCalibration(bad); err == nil {
+		t.Fatal("corrupt calibration file must be reported")
+	}
+
+	// Recovery discards pending immediately in Update (not only manual API).
+	p := New(1 << 20)
+	// Enroll a pending forecast with positive TTE, then recover headroom.
+	for i := int64(0); i < 8; i++ {
+		p.Update(Sample{MonotonicMs: i * 5000, HeadroomBytes: float64(2<<20 - i*(1<<16))})
+	}
+	if p.pending == nil {
+		// If rate was not consuming enough to enroll, force the state the
+		// lifecycle hook exists to clear.
+		p.enroll(600, 8)
+	}
+	if p.pending == nil {
+		t.Fatal("test setup: expected pending forecast")
+	}
+	beforeInactive := p.inactive
+	p.Update(Sample{MonotonicMs: 8 * 5000, HeadroomBytes: float64(4 << 20)})
+	if p.pending != nil {
+		t.Fatal("recovered headroom must discard pending forecast")
+	}
+	if p.inactive != beforeInactive+1 {
+		t.Fatalf("inactive=%d, want %d after discard", p.inactive, beforeInactive+1)
 	}
 }
 
