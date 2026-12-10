@@ -53,17 +53,27 @@ func RenderForecast(f ForecastLine) string {
 		// threshold for hours. at/below is a state, not a prediction.
 		tte = "at/below critical free threshold"
 	default:
-		tte = fmt.Sprintf("ETA %s", time.Duration(f.TteS*float64(time.Second)).Round(time.Second))
+		tte = fmt.Sprintf("ETA %s", renderETA(f.TteS))
 	}
 	trust := "uncalibrated (conformal warmup)"
 	if f.Actionable && f.Calibrated {
-		trust = fmt.Sprintf("calibrated, lower bound %s", time.Duration(f.LowerS*float64(time.Second)).Round(time.Second))
+		trust = fmt.Sprintf("calibrated, lower bound %s", renderETA(f.LowerS))
 	} else if f.Actionable {
 		trust = "uncalibrated but actionable"
 	} else if f.Calibrated {
 		trust = "calibrated but not actionable"
 	}
 	return fmt.Sprintf("forecast: %s | confidence %.2f | %s", tte, f.Confidence, trust)
+}
+
+func renderETA(s float64) string {
+	if s <= 0 {
+		return "0s"
+	}
+	if s < 1 {
+		return "<1s"
+	}
+	return time.Duration(s * float64(time.Second)).Round(time.Second).String()
 }
 
 func RenderClassification(v classify.Verdict, growthMB int64) string {

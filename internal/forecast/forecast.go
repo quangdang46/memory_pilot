@@ -172,9 +172,12 @@ func (f *Forecaster) Update(s Sample) Out {
 	}
 	f.prevTte = out.TteS
 
-	// conformal enrollment: resolve pending, enroll new (only when crossing imminent)
+	// conformal enrollment: resolve pending, enroll new (only when crossing imminent).
+	// Require TteS > 0: at-floor episodes (TteS==0) resolve to a perfect 0
+	// score each tick, completing warmup on floor-sitting instead of
+	// predicted crossings.
 	f.resolvePending(s, out)
-	if out.TteS >= 0 && out.TteS <= HorizonCapS && !out.FallbackActive {
+	if out.TteS > 0 && out.TteS <= HorizonCapS && !out.FallbackActive {
 		f.enroll(out.TteS, s.MonotonicMs/1000)
 	}
 	out.Calibrated = len(f.scores) >= CfgWarmup && !f.pendingActive()

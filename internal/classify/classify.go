@@ -280,6 +280,11 @@ func Classify(s SeriesStats) Verdict {
 	if s.DurationS < MinSuspectWindowS {
 		v.Basis = append(v.Basis, fmt.Sprintf("window %ds < %ds — too short", s.DurationS, MinSuspectWindowS))
 	}
+	if len(v.Basis) == 0 {
+		// Every path must return a basis (SI-5): cache-role / low-growth
+		// unknowns had none and rendered "basis: []".
+		v.Basis = append(v.Basis, "no sustained growth in window and leak conditions not met")
+	}
 	return v
 }
 

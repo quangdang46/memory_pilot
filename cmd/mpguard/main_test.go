@@ -319,12 +319,16 @@ func TestSameProcessIdentityGate(t *testing.T) {
 		{"pid gone", start, exe, model.ProcessIdentity{}, false, false},
 		{"recycled pid, new start", start, exe,
 			fresh(start.Add(30*time.Second), exe), true, false},
-		{"same second, different usec still same", start, exe,
-			fresh(start.Add(500*time.Microsecond), exe), true, true},
+		// Microseconds are part of proc_bsdinfo identity: a different
+		// usec in the same second is not the same process.
+		{"same second, different usec is reuse", start, exe,
+			fresh(start.Add(500*time.Microsecond), exe), true, false},
 		{"different exe, same start", start, exe,
 			fresh(start, "/usr/local/bin/other"), true, false},
-		{"fresh exe unreadable is not evidence", start, exe,
-			fresh(start, "node"), true, true},
+		// Expected exe is a real path but fresh lookup lost it: cannot
+		// positively re-identify, so fail closed.
+		{"fresh exe unreadable is fail-closed", start, exe,
+			fresh(start, "node"), true, false},
 		{"zero fresh start", start, exe,
 			fresh(time.Time{}, exe), true, false},
 	}

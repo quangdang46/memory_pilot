@@ -450,21 +450,23 @@ func identityConfirmed(v victim) bool {
 // sameProcess is the pure decision behind identityConfirmed, factored out
 // so the pid-reuse rule is testable without a live process table.
 //
-// Start time is compared at second granularity: the snapshot stores
-// microseconds from proc_bsdinfo, but two processes born inside the same
-// second are not distinguishable by this tuple, and that residual is
-// documented rather than hidden. The executable path is checked only when
-// both sides carry a real path ("/..." ) — proc_pidpath legitimately fails
-// for some live processes, and a missing path is not evidence of reuse.
+// Start time is compared at full precision (proc_bsdinfo gives usec).
+// If the victim snapshot carried a real executable path but the fresh
+// lookup cannot read one, treat that as non-confirmable (fail closed):
+// we must not signal a pid we cannot positively re-identify.
 func sameProcess(expectedStart time.Time, expectedExe string, fresh model.ProcessIdentity, ok bool) bool {
 	if !ok || fresh.StartTime.IsZero() {
 		return false
 	}
-	if fresh.StartTime.Unix() != expectedStart.Unix() {
+	if !fresh.StartTime.Equal(expectedStart) {
 		return false
 	}
-	if strings.Contains(expectedExe, "/") && strings.Contains(fresh.Executable, "/") &&
-		fresh.Executable != expectedExe {
+	expectedHasPath := strings.Contains(expectedExe, "/")
+	freshHasPath := strings.Contains(fresh.Executable, "/")
+	if expectedHasPath && !freshHasPath {
+		return false
+	}
+	if expectedHasPath && freshHasPath && fresh.Executable != expectedExe {
 		return false
 	}
 	return true

@@ -442,18 +442,21 @@ func TestVerdictSeesTheClosedWindow(t *testing.T) {
 	if cls == nil {
 		t.Fatal("no classification written")
 	}
-	growth, _ := cls["growth_mb"].(float64)
-	if growth <= 0 {
-		t.Errorf("verdict reports growth_mb=%v for a group that grew every "+
-			"tick of the window — the classifier read the counters after they "+
-			"were reset (signals: %v)", growth, cls["signals"])
-	}
 	sig, _ := cls["signals"].(map[string]any)
 	if sig == nil {
 		t.Fatal("no signals recorded — the verdict cannot be checked")
 	}
 	if gb, _ := sig["growth_bytes"].(float64); gb <= 0 {
 		t.Errorf("signals growth_bytes=%v: classifier saw a reset window", gb)
+	}
+	// growth_mb is 0 for Unknown by contract; the non-reset evidence is
+	// signals.growth_bytes above (the bug this test catches).
+	bucket, _ := cls["bucket"].(string)
+	growth, _ := cls["growth_mb"].(float64)
+	if bucket != "unknown" && growth <= 0 {
+		t.Errorf("verdict reports growth_mb=%v for a group that grew every "+
+			"tick of the window — the classifier read the counters after they "+
+			"were reset (signals: %v)", growth, cls["signals"])
 	}
 }
 

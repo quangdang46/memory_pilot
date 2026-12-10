@@ -439,6 +439,11 @@ func (p *Pipeline) attrStats(anchor string) attribution.SeriesStats {
 // said 409 MB). Workload and cache are window judgements and keep the window.
 func decidedGrowthMB(b classify.Bucket, windowBytes, netBytes, grossBytes int64) int64 {
 	switch b {
+	case classify.Unknown:
+		// Unknown means "no sustained growth established" — quoting window
+		// growth beside it contradicted the verdict (classify documents
+		// GrowthMB '0 when unknown').
+		return 0
 	case classify.SubprocessAccumulation, classify.LeakSuspicion:
 		// netBytes, not grossBytes: the branch decides on what the group
 		// actually added. Quoting gross made a group holding 3.2 GB steady
