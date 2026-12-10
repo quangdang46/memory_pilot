@@ -152,7 +152,7 @@ func main() {
 	if len(cands) > *maxN {
 		cands = cands[:*maxN]
 	}
-	report := mpguardReport{DryRun: *dryRun || !*yes}
+	report := mpguardReport{DryRun: *dryRun || !*yes, Victims: []victimJSON{}, Killed: []killJSON{}, Failed: []killJSON{}}
 	for _, c := range cands {
 		report.Victims = append(report.Victims, victimJSON{
 			Pid: c.pid, Name: c.name, Exe: c.exe,
@@ -210,20 +210,19 @@ func main() {
 	for _, c := range cands {
 		victims[c.pid] = c
 	}
-	var killed, failed int
-	report.Killed, report.Failed, killed, failed = terminateCandidates(cands, identityConfirmed, signalProcess, *jsonOut)
+	report.Killed, report.Failed, _, _ = terminateCandidates(cands, identityConfirmed, signalProcess, *jsonOut)
 	if *escalateAfter > 0 && len(report.Killed) > 0 {
 		// A process that ignores SIGTERM still holds its memory. Give it a
 		// bounded grace, then finish the job — an orphaned idle process has
 		// no state worth preserving, which is the whole reason it qualified.
 		time.Sleep(*escalateAfter)
-		report.Killed, report.Failed, failed = escalateSurvivors(report.Killed, victims, identityConfirmed, signalProcess, *escalateAfter, *jsonOut, report.Failed, failed)
+		report.Killed, report.Failed, _ = escalateSurvivors(report.Killed, victims, identityConfirmed, signalProcess, *escalateAfter, *jsonOut, report.Failed, 0)
 	}
 	if *jsonOut {
 		printJSON(report)
 	} else {
-		fmt.Printf("\n%d terminated, %d failed\n", killed, failed)
-		if failed > 0 {
+		fmt.Printf("\n%d terminated, %d failed\n", len(report.Killed), len(report.Failed))
+		if len(report.Failed) > 0 {
 			os.Exit(1)
 		}
 	}
@@ -259,6 +258,16 @@ type killJSON struct {
 }
 
 func printJSON(r mpguardReport) {
+	// Cross-binary JSON contract: empty must be [], not null.
+	if r.Victims == nil {
+		r.Victims = []victimJSON{}
+	}
+	if r.Killed == nil {
+		r.Killed = []killJSON{}
+	}
+	if r.Failed == nil {
+		r.Failed = []killJSON{}
+	}
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	_ = enc.Encode(r)
@@ -304,6 +313,29 @@ func terminateCandidates(cands []victim, identityOK func(victim) bool, signal fu
 	return killed, failed, nKilled, nFailed
 }
 
+// postKillWait is how long escalateSurvivors polls after SIGKILL before
+// declaring failure. Package var so tests can shrink it (dogfood cost).
+var postKillWait = 2 * time.Second
+var postKillPoll = 10 * time.Millisecond
+
+// waitKilled reports true once the victim is gone or its pid no longer
+// carries the victim's identity. A SIGKILLed process dies asynchronously
+// (and may linger as an unreaped zombie), so a single immediate probe
+// false-fails; poll until the deadline. Injected via identityOK/signal
+// so tests use instant fakes.
+func waitKilled(pid int32, v victim, identityOK func(victim) bool, signal func(int32, syscall.Signal) error) bool {
+	deadline := time.Now().Add(postKillWait)
+	for {
+		if signal(pid, 0) != nil || !identityOK(v) {
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(postKillPoll)
+	}
+}
+
 // escalateSurvivors finishes TERM survivors with SIGKILL after the grace
 // period. Identity is re-validated before the sig-0 probe AND the KILL —
 // the probe is itself a signal.
@@ -342,13 +374,19 @@ func escalateSurvivors(killed []killJSON, victims map[int32]victim, identityOK f
 			continue // already gone
 		}
 		if err := signal(k.Pid, syscall.SIGKILL); err != nil {
-			// Could not deliver the finishing signal — the TERM may
-			// still work. Keep the row in killed as TERM; do not claim
-			// a KILL that was never sent, and do not double-report.
-			if !jsonOut {
-				fmt.Printf("  pid %-7d SIGKILL failed: %v\n", k.Pid, err)
+			// Could not deliver the finishing signal. If the process
+			// is already gone, that's fine; if it's still alive, keep
+			// it as a failed KILL (never report an unsent KILL as a
+			// successful TERM-kill — SI-5).
+			if signal(k.Pid, 0) != nil || !identityOK(v) {
+				k.Signal = "TERM (exited during grace)"
+				kept = append(kept, k)
+			} else {
+				k.Signal = "KILL"
+				k.Error = err.Error()
+				failed = append(failed, k)
+				nFailed++
 			}
-			kept = append(kept, k)
 			continue
 		}
 		k.Signal = "KILL"
@@ -359,7 +397,12 @@ func escalateSurvivors(killed []killJSON, victims map[int32]victim, identityOK f
 		// checking is exactly the false-success SI-5 forbids: verify
 		// the process is actually gone — or the pid is no longer the
 		// victim's (recycled), which also means the victim is gone.
-		if signal(k.Pid, 0) == nil && identityOK(v) {
+		// Death is asynchronous: a dying/zombie victim still answers
+		// kill(pid,0)==0 with its identity intact. Poll briefly instead
+		// of failing on the first probe (audit 2026-12-09 dogfood:
+		// a TERM-ignoring sleeper was SIGKILLed, then reported "still
+		// alive" while already dead).
+		if !waitKilled(k.Pid, v, identityOK, signal) {
 			failed = append(failed, killJSON{
 				Pid: k.Pid, Name: k.Name, FootprintMB: k.FootprintMB,
 				Signal: "KILL", Error: "process still alive after SIGKILL",
