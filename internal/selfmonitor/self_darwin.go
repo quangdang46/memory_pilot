@@ -37,24 +37,24 @@ type rusageV4 struct {
 }
 
 // selfRSSBytes returns the daemon's own resident size (what `ps` reports
-// as RSS). PhysFootprint was used before bead wpp: it counts compressed
-// and swapped pages the kernel charges to the process, so status showed
-// ~83MB for a daemon occupying 22MB resident — the budget thresholds in
-// monitor.go are RSS budgets, so the measurement must be resident bytes.
-// ok=false means the measurement FAILED (symbols unresolved, syscall
-// error) — it is NOT a zero reading, and callers must not treat it as
-// one (SI-4).
-func selfRSSBytes() (uint64, bool) {
+// as RSS) for display, plus phys footprint for self-protection: under
+// pressure the kernel compresses/swaps a leaking daemon's untouched
+// pages out of ResidentSize while phys_footprint keeps the charge — the
+// 400MB hard cap must key on max(resident, footprint) or the breach
+// streak resets exactly when it matters (audit). ok=false means the
+// measurement FAILED (symbols unresolved, syscall error) — it is NOT a
+// zero reading, and callers must not treat it as one (SI-4).
+func selfRSSBytes() (rssBytes, footprintBytes uint64, ok bool) {
 	ensureLoaded()
 	if addrProcPidRusage == 0 {
-		return 0, false
+		return 0, 0, false
 	}
 	var ru rusageV4
 	r, _, _ := purego.SyscallN(addrProcPidRusage, uintptr(ownPid()), 4, uintptr(unsafe.Pointer(&ru)), 0, 0, 0)
 	if r != 0 {
-		return 0, false
+		return 0, 0, false
 	}
-	return ru.ResidentSize, true
+	return ru.ResidentSize, ru.PhysFootprint, true
 }
 
 func selfCPURusage() (user, sys float64) {

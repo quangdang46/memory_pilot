@@ -1062,6 +1062,17 @@ func (h *daemonHandler) handleAdmit(ctx context.Context, req ipc.Request) (ipc.R
 			"stop_armed": auth != "", "decision": arg.Decision,
 			"headroom_mb": arg.HeadroomMB, "peer_pid": peer, "peer_verified": hasPeer})
 	case "admit_exit":
+		// Symmetric with "admit": only the parent that registered the
+		// pid may deregister it. Without this, any same-uid process
+		// could disarm a stop-authorized L2 target (SI-1).
+		if !hasPeer {
+			return ipc.Response{V: ipc.ProtocolVersion,
+				Error: "refused: admit_exit requires a verifiable peer credential"}, nil
+		}
+		if parent := h.parentOf(arg.Pid); parent != peer || parent <= 0 {
+			return ipc.Response{V: ipc.ProtocolVersion,
+				Error: "refused: caller is not the parent of that pid"}, nil
+		}
 		reg.Forget(arg.Pid)
 		_ = h.lg.Append(map[string]any{"kind": "admission_exit", "at": time.Now(),
 			"pid": arg.Pid, "peer_pid": peer})

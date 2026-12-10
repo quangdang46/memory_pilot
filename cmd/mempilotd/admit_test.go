@@ -109,3 +109,39 @@ func TestDoctorReportsMissingLedgerWithoutPanicking(t *testing.T) {
 		t.Fatalf("doctor failed: %s", resp.Error)
 	}
 }
+
+func TestAdmitExitRefusesWithoutPeerPID(t *testing.T) {
+	h, _, reg := newTestHandler(t)
+	reg.Register(executor.OwnedPid{Pid: 42, Pgid: 42, StartSec: 1, Auth: "allow-stop"})
+	arg, _ := json.Marshal(map[string]any{"pid": 42})
+	resp, err := h.handleAdmit(context.Background(), ipc.Request{V: ipc.ProtocolVersion, Op: "admit_exit", Arg: arg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.OK {
+		t.Fatal("admit_exit accepted a request with no peer credential")
+	}
+	if _, ok := reg.Lookup(42); !ok {
+		t.Fatal("SI-1: admit_exit without peer proof deregistered a stop-authorized pid")
+	}
+}
+
+func TestAdmitExitRefusesNonParent(t *testing.T) {
+	h, _, reg := newTestHandler(t)
+	reg.Register(executor.OwnedPid{Pid: 42, Pgid: 42, StartSec: 1, Auth: "allow-stop"})
+	resp := func() ipc.Response {
+		arg, _ := json.Marshal(map[string]any{"pid": 42})
+		ctx := ipc.WithPeerPID(context.Background(), 999) // not parent; plat nil => unknown
+		resp, err := h.handleAdmit(ctx, ipc.Request{V: ipc.ProtocolVersion, Op: "admit_exit", Arg: arg})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}()
+	if resp.OK {
+		t.Fatal("admit_exit accepted a non-parent caller")
+	}
+	if _, ok := reg.Lookup(42); !ok {
+		t.Fatal("non-parent admit_exit deregistered a stop-authorized pid")
+	}
+}

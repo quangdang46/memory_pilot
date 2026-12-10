@@ -32,11 +32,12 @@ type Budget struct {
 }
 
 type snapshot struct {
-	rssBytes   atomic.Int64
-	rssOK      atomic.Bool  // last selfRSSBytes() read succeeded
-	cpuSeconds atomic.Int64 // user+sys via rusage, sampled
-	goroutines atomic.Int64
-	ledgerSize atomic.Int64
+	rssBytes       atomic.Int64
+	footprintBytes atomic.Int64
+	rssOK          atomic.Bool  // last selfRSSBytes() read succeeded
+	cpuSeconds     atomic.Int64 // user+sys via rusage, sampled
+	goroutines     atomic.Int64
+	ledgerSize     atomic.Int64
 }
 
 type Monitor struct {
@@ -110,8 +111,9 @@ func (m *Monitor) SetHealthy(h bool) { m.healthy.Store(h) }
 
 // Sample records self-usage; called once per tick from the supervisor.
 func (m *Monitor) Sample(ledgerBytes int64) {
-	if rss, ok := selfRSSBytes(); ok {
+	if rss, footprint, ok := selfRSSBytes(); ok {
 		m.snap.rssBytes.Store(int64(rss))
+		m.snap.footprintBytes.Store(int64(footprint))
 		m.snap.rssOK.Store(true)
 	} else {
 		// Keep the last known RSS for display, but mark the read failed so
@@ -124,12 +126,13 @@ func (m *Monitor) Sample(ledgerBytes int64) {
 }
 
 type SelfSnapshot struct {
-	RSSMB      float64
-	RSSOK      bool // false: last self-RSS read failed; RSSMB is stale
-	Goroutines int
-	LedgerMB   float64
-	CPUPct     float64
-	Budget     Budget
+	RSSMB       float64
+	FootprintMB float64
+	RSSOK       bool // false: last self-RSS read failed; RSSMB/FootprintMB are stale
+	Goroutines  int
+	LedgerMB    float64
+	CPUPct      float64
+	Budget      Budget
 }
 
 func (m *Monitor) Snapshot() SelfSnapshot {
@@ -144,12 +147,13 @@ func (m *Monitor) Snapshot() SelfSnapshot {
 		pct = cpu / elapsed * 100
 	}
 	return SelfSnapshot{
-		RSSMB:      float64(m.snap.rssBytes.Load()) / 1e6,
-		RSSOK:      m.snap.rssOK.Load(),
-		Goroutines: int(m.snap.goroutines.Load()),
-		LedgerMB:   float64(m.snap.ledgerSize.Load()) / 1e6,
-		CPUPct:     pct,
-		Budget:     m.Budget(),
+		RSSMB:       float64(m.snap.rssBytes.Load()) / 1e6,
+		FootprintMB: float64(m.snap.footprintBytes.Load()) / 1e6,
+		RSSOK:       m.snap.rssOK.Load(),
+		Goroutines:  int(m.snap.goroutines.Load()),
+		LedgerMB:    float64(m.snap.ledgerSize.Load()) / 1e6,
+		CPUPct:      pct,
+		Budget:      m.Budget(),
 	}
 }
 
@@ -166,7 +170,15 @@ func (m *Monitor) ObserveAndMaybeDegrade() SelfSnapshot {
 		return s
 	}
 	m.rssFailStreak.Store(0)
-	over := s.RSSMB > hardRSSMB
+	// Footprint floors the hard cap: kernel compression/swap moves a
+	// leaking daemon's untouched pages out of resident size while the
+	// charge (and the failure) remains. Ladder thresholds still key on
+	// resident size (live cost), but over-budget uses the larger number.
+	service := s.RSSMB
+	if s.FootprintMB > service {
+		service = s.FootprintMB
+	}
+	over := service > hardRSSMB
 	m.overBudget.Store(over)
 	if over {
 		// failure-recovery §2 step 5: the exit itself is the supervisor's
