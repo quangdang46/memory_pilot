@@ -35,6 +35,7 @@ type snapshot struct {
 	rssBytes       atomic.Int64
 	footprintBytes atomic.Int64
 	rssOK          atomic.Bool  // last selfRSSBytes() read succeeded
+	sampledAt      atomic.Int64 // unix nanos of last successful RSS/footprint read
 	cpuSeconds     atomic.Int64 // user+sys via rusage, sampled
 	goroutines     atomic.Int64
 	ledgerSize     atomic.Int64
@@ -114,6 +115,7 @@ func (m *Monitor) Sample(ledgerBytes int64) {
 	if rss, footprint, ok := selfRSSBytes(); ok {
 		m.snap.rssBytes.Store(int64(rss))
 		m.snap.footprintBytes.Store(int64(footprint))
+		m.snap.sampledAt.Store(time.Now().UnixNano())
 		m.snap.rssOK.Store(true)
 	} else {
 		// Keep the last known RSS for display, but mark the read failed so
@@ -129,6 +131,7 @@ type SelfSnapshot struct {
 	RSSMB       float64
 	FootprintMB float64
 	RSSOK       bool // false: last self-RSS read failed; RSSMB/FootprintMB are stale
+	SampledAt   time.Time
 	Goroutines  int
 	LedgerMB    float64
 	CPUPct      float64
@@ -146,10 +149,15 @@ func (m *Monitor) Snapshot() SelfSnapshot {
 	if elapsed > 0 {
 		pct = cpu / elapsed * 100
 	}
+	var sampled time.Time
+	if ns := m.snap.sampledAt.Load(); ns > 0 {
+		sampled = time.Unix(0, ns)
+	}
 	return SelfSnapshot{
 		RSSMB:       float64(m.snap.rssBytes.Load()) / 1e6,
 		FootprintMB: float64(m.snap.footprintBytes.Load()) / 1e6,
 		RSSOK:       m.snap.rssOK.Load(),
+		SampledAt:   sampled,
 		Goroutines:  int(m.snap.goroutines.Load()),
 		LedgerMB:    float64(m.snap.ledgerSize.Load()) / 1e6,
 		CPUPct:      pct,

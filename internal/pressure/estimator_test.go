@@ -172,13 +172,19 @@ func TestDwellStillGatesWithClock(t *testing.T) {
 	if got := e.Update(in); got.State != Prevent {
 		t.Fatalf("first sample should publish: %s", got.State)
 	}
-	in.Sample.MonotonicMs = 6000 // 5s later: inside the 15s dwell
+	in.Sample.MonotonicMs = 6000 // 5s later: inside dwell
 	in.Sample.KernelLevel = model.LevelNormal
 	if got := e.Update(in); got.State != Prevent {
 		t.Errorf("recovery published inside dwell window: %s", got.State)
 	}
+	// De-escalation uses a longer hold (anti-flap); 30s is past the 15s
+	// escalation dwell but still inside the 60s de-escalation hold.
 	in.Sample.MonotonicMs = 30000
+	if got := e.Update(in); got.State != Prevent {
+		t.Errorf("recovery published inside de-escalation dwell: %s", got.State)
+	}
+	in.Sample.MonotonicMs = 70000
 	if got := e.Update(in); got.State != Normal {
-		t.Errorf("recovery blocked past dwell: %s", got.State)
+		t.Errorf("recovery blocked past de-escalation dwell: %s", got.State)
 	}
 }

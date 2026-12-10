@@ -885,8 +885,12 @@ func (h *daemonHandler) Handle(ctx context.Context, req ipc.Request) (ipc.Respon
 		// A ledger that stopped accepting writes must not report the size of
 		// what it wrote before it broke and look fine.
 		ledgerOK, ledgerErr, ledgerSeq := h.lg.Health()
+		var rssAgeS int64
+		if !s.SampledAt.IsZero() {
+			rssAgeS = int64(time.Since(s.SampledAt).Seconds())
+		}
 		raw, _ := json.Marshal(map[string]any{
-			"healthy": h.mon.Healthy(), "rss_mb": s.RSSMB, "rss_ok": s.RSSOK, "cpu_pct": s.CPUPct,
+			"healthy": h.mon.Healthy(), "rss_mb": s.RSSMB, "footprint_mb": s.FootprintMB, "rss_ok": s.RSSOK, "rss_age_s": rssAgeS, "cpu_pct": s.CPUPct,
 			"goroutines": s.Goroutines, "ledger_mb": s.LedgerMB, "detail": s.Budget.Detail,
 			"ledger_healthy": ledgerOK, "ledger_error": ledgerErr, "ledger_seq": ledgerSeq,
 			"kernel_level": lastLevel, "free_mb": lastFreeMB, "line": line,

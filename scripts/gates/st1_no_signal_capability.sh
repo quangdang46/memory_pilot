@@ -39,4 +39,15 @@ n=$(grep -c 'syscall.Kill' "$ALLOW_GUARD" || true)
 deps=$(go list -deps ./cmd/mempilotd 2>/dev/null | grep -c 'memory_pilot/cmd/mpguard' || true)
 [ "$deps" = 0 ] || { echo "ST-1 VIOLATION: mempilotd depends on cmd/mpguard"; viol=1; }
 
-[ "$viol" = 0 ] && echo "ST-1 pass: 2 audited signal call sites, daemon cannot reach the helper" || exit 1
+# ADR-015 allows mempilotd to *exec* mpguard (a separate binary) as an
+# auto-relief lane. Other existing exec uses are non-signalling helpers
+# (osascript notification). This gate makes every exec site visible and
+# requires the mpguard launch to remain in the audited autorelief adapter.
+exec_hits=$(grep -rn --include='*.go' -E 'exec\.Command(Context)?\(|os\.StartProcess\(' cmd/mempilotd 2>/dev/null | grep -v '_test.go' | grep -v 'cmd/mempilotd/autorelief.go' | grep -v 'cmd/mempilotd/notify_darwin.go' || true)
+[ -z "$exec_hits" ] || { echo "ST-1 VIOLATION: daemon exec outside allowlisted adapters:"; echo "$exec_hits"; viol=1; }
+guard_exec=$(grep -c 'exec.CommandContext(' cmd/mempilotd/autorelief.go 2>/dev/null || true)
+[ "$guard_exec" = 1 ] || { echo "ST-1 VIOLATION: autorelief exec.CommandContext sites = $guard_exec (must be 1)"; viol=1; }
+notify_exec=$(grep -c 'exec.Command(' cmd/mempilotd/notify_darwin.go 2>/dev/null || true)
+[ "$notify_exec" = 1 ] || { echo "ST-1 VIOLATION: notify_darwin exec.Command sites = $notify_exec (must be 1)"; viol=1; }
+
+[ "$viol" = 0 ] && echo "ST-1 pass: 2 audited signal call sites; daemon imports no mpguard; only autorelief adapter execs helper" || exit 1

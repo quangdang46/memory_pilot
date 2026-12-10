@@ -28,6 +28,7 @@ const (
 	DiskRefPct              = 15.0
 	HysteresisPct           = 5.0
 	MinDwellS               = 15
+	MinDeescalateDwellS     = 60
 )
 
 // State — five states; Unknown is real, never an alias for Normal.
@@ -113,7 +114,11 @@ func (e *Estimator) Update(in Input) StateOut {
 			e.candSinceS = nowS
 			dwellS = 0
 		}
-		dwelled := !clockOK || dwellS >= MinDwellS
+		minDwell := int64(MinDwellS)
+		if rank(out.State) < rank(e.last) {
+			minDwell = MinDeescalateDwellS
+		}
+		dwelled := !clockOK || dwellS >= minDwell
 		immediate := rank(out.State) > rank(e.last) && out.State == Critical
 		if dwelled || immediate || e.last == Unknown {
 			out.Transition = &Transition{From: e.last, To: out.State, Reason: out.Provenance}
