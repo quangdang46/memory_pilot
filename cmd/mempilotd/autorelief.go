@@ -157,7 +157,21 @@ func mpguardArgs(keep []string, orphansOnly bool) []string {
 // It runs in a goroutine: the helper takes seconds (scan + grace period) and
 // the system tick must not stall behind it. extraArgs carries anomaly-mode
 // flags (e.g. --pid); trigger names what asked for the run in the ledger.
+//
+// Mode gate (SI-5 / observe doctrine): mpguard signals foreign processes,
+// so it is armed only in canary/enforce — the same rule as L2 stop
+// authorization (stopArmedForMode). Observe records the decision but never
+// acts; cache purge is the only pre-kill action and is handled above.
 func (h *daemonHandler) runMPGuard(mp string, level model.PressureLevel, orphansOnly bool, freeBefore float64, extraArgs []string, trigger string) {
+	if !stopArmedForMode(h.mode, true) {
+		_ = h.lg.Append(map[string]any{
+			"kind": "auto_relief", "at": time.Now(), "kernel_level": int(level),
+			"trigger": trigger, "orphans_only": orphansOnly, "tier": tierName(orphansOnly),
+			"result": "mode_observe_skipped", "mode": h.mode, "mpguard": mp,
+			"keep": h.autoReliefKeep, "free_mb_before": freeBefore,
+		})
+		return
+	}
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()

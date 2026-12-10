@@ -139,6 +139,16 @@ func (rl *rateLimiter) allow(k model.ActionKind, now time.Time) (bool, string) {
 			keep = append(keep, t)
 		}
 	}
+	// Minimum gap between attempts (L2 scarce): even one fast retry must
+	// not bypass the hourly cap's intent. Previously written but never read.
+	if gap, ok := rl.minGap[k]; ok && gap > 0 {
+		for _, t := range keep {
+			if now.Sub(t) < gap {
+				rl.counts[k] = keep
+				return false, fmt.Sprintf("rate limit: %s min gap %s", k, gap)
+			}
+		}
+	}
 	if len(keep) >= max {
 		rl.counts[k] = keep
 		return false, fmt.Sprintf("rate limit: %s %d/hour", k, max)
@@ -244,8 +254,8 @@ func New(guard *ActionGuard) *Executor {
 	return &Executor{Guard: guard, registry: guard.Registry, limiter: newRateLimiter(), res: newResult()}
 }
 
-// Execute: guard → rate limit → actor → verify. Never returns "succeeded"
-// without a separate verification verdict.
+// Execute: guard → breaker → rate limit → actor → verify. Never returns
+// "succeeded" without a separate verification verdict.
 func (e *Executor) Execute(ctx context.Context, d Decision) model.ActionResult {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -253,6 +263,11 @@ func (e *Executor) Execute(ctx context.Context, d Decision) model.ActionResult {
 	if c := e.Guard.Revalidate(d, time.Now()); !c.OK {
 		ar.State = "refused"
 		ar.Evidence = map[string]string{"reason": c.Reason}
+		return ar
+	}
+	if e.Broken(d.Candidate.Kind) {
+		ar.State = "refused"
+		ar.Evidence = map[string]string{"reason": "circuit breaker open (3+ consecutive failures) for " + string(d.Candidate.Kind)}
 		return ar
 	}
 	if ok, why := e.limiter.allow(d.Candidate.Kind, time.Now()); !ok {
@@ -289,21 +304,22 @@ func (e *Executor) Execute(ctx context.Context, d Decision) model.ActionResult {
 		ar.State = "refused"
 		ar.Evidence = map[string]string{"reason": "kind outside allowlist (SI-2)"}
 	}
+	e.res.mu.Lock()
 	if ar.State == "failed" {
-		e.res.mu.Lock()
 		e.res.fails[d.Candidate.Kind]++
-		n := e.res.fails[d.Candidate.Kind]
-		e.res.mu.Unlock()
-		_ = n // breaker state read via Broken()
+	} else if ar.State == "executed" {
+		e.res.fails[d.Candidate.Kind] = 0 // consecutive failures, not cumulative
 	}
+	e.res.mu.Unlock()
 	return ar
 }
 
 // Allowlist returns one entry per sealed action kind, in the closed order
 // the Executor dispatches on. It is policy surface, not state: a kind with a
-// tripped breaker reads "broken" so `mempilot policy` shows what would be
-// refused, not merely what is permitted in principle (SI-2).
-func (e *Executor) Allowlist() []AllowEntry {
+// tripped breaker reads "broken" and one the daemon's current mode cannot
+// run reads "blocked", so `mempilot policy` shows what would be refused,
+// not merely what is permitted in principle (SI-2).
+func (e *Executor) Allowlist(mode policy.Mode) []AllowEntry {
 	kinds := []model.ActionKind{
 		model.ActionTrimOwnBuffers,
 		model.ActionRotateOwnLedger,
@@ -314,7 +330,9 @@ func (e *Executor) Allowlist() []AllowEntry {
 	out := make([]AllowEntry, 0, len(kinds))
 	for _, k := range kinds {
 		st := "allowed"
-		if e.Broken(k) {
+		if req, ok := policy.RequiredMode[k]; ok && modeRank(req) > modeRank(mode) {
+			st = fmt.Sprintf("blocked (requires %s)", req)
+		} else if e.Broken(k) {
 			st = "broken (3+ consecutive failures)"
 		}
 		out = append(out, AllowEntry{Kind: string(k), State: st})

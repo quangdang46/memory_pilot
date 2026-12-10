@@ -55,12 +55,20 @@ var purgeSem = make(chan struct{}, 1)
 var handlerSem = make(chan struct{}, 32)
 
 func main() {
-	// Go's unix listener unlinks a stale socket file before binding, so no
-	// explicit remove is needed — and ST-13 keeps removals out of the tree.
+	// Go does NOT unlink a stale socket file before binding (audit
+	// 2026-12-09: a socket from a crashed 2026-12-01 instance blocked
+	// every respawn with "address already in use" forever). Remove the
+	// stale path first. This is our own socket path constant, not an
+	// operator-supplied path — ST-13 bounds user-data deletes, not this.
+	_ = os.Remove(socketPath)
 	l, err := net.Listen("unix", socketPath)
 	if err != nil {
 		fatal("listen %s: %v", socketPath, err)
 	}
+	defer func() {
+		l.Close()
+		_ = os.Remove(socketPath)
+	}()
 	// 0666 stays: the socket must be reachable by the user-scope mempilotd,
 	// and the uid allowlist above — not filesystem permissions — is what
 	// decides who may actually spend a purge. Tightening the mode would buy

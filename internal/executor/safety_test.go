@@ -148,7 +148,7 @@ func TestRegistryReapsDeadPids(t *testing.T) {
 // the surface that was returning 827 KB of ledger rows instead.
 func TestAllowlistReportsSealedKinds(t *testing.T) {
 	ex := New(guard(policy.ModeCanary))
-	entries := ex.Allowlist()
+	entries := ex.Allowlist(policy.ModeCanary)
 	want := []string{"trim_own_buffers", "rotate_own_ledger", "emit_advisory", "defer_launch", "stop_owned_child"}
 	if len(entries) != len(want) {
 		t.Fatalf("allowlist has %d entries, want %d: %+v", len(entries), len(want), entries)
@@ -163,9 +163,63 @@ func TestAllowlistReportsSealedKinds(t *testing.T) {
 	}
 	// A kind whose breaker tripped must read broken, not allowed.
 	ex.res.fails[model.ActionTrimOwnBuffers] = 3
-	for _, e := range ex.Allowlist() {
+	for _, e := range ex.Allowlist(policy.ModeCanary) {
 		if e.Kind == "trim_own_buffers" && e.State != "broken (3+ consecutive failures)" {
 			t.Errorf("tripped kind state = %q, want broken", e.State)
 		}
+	}
+}
+
+// In observe mode the L2 kind must read blocked, not allowed — the
+// executor refuses it there (policyRequired canary), and policy surface
+// must not claim otherwise.
+func TestAllowlistModeBlindBlocked(t *testing.T) {
+	ex := New(guard(policy.ModeObserve))
+	for _, e := range ex.Allowlist(policy.ModeObserve) {
+		if e.Kind == "stop_owned_child" && e.State != "blocked (requires canary)" {
+			t.Errorf("observe-mode stop_owned_child = %q, want blocked (requires canary)", e.State)
+		}
+		if e.Kind != "stop_owned_child" && e.State != "allowed" {
+			t.Errorf("observe-mode %q = %q, want allowed", e.Kind, e.State)
+		}
+	}
+}
+
+// Breaker must actually gate Execute (was dead code: counted but never
+// consulted), and failure counts are consecutive — a success resets.
+func TestBreakerGatesExecuteAndResetsOnSuccess(t *testing.T) {
+	e := New(guard(policy.ModeEnforce))
+	e.Actors = testActors()
+	// Pre-trip the breaker directly (the state Broken() reads).
+	e.res.fails[model.ActionTrimOwnBuffers] = 3
+	ar := e.Execute(context.Background(), dec(model.ActionTrimOwnBuffers, 0, ""))
+	if ar.State != "refused" || ar.Evidence["reason"] == "" {
+		t.Fatalf("tripped kind executed or gave no reason: %+v", ar)
+	}
+	// Consecutive: one success after two failures clears the count.
+	e.res.fails[model.ActionTrimOwnBuffers] = 2
+	// Reset the rate limiter's window so the success lands cleanly.
+	e.limiter.counts[model.ActionTrimOwnBuffers] = nil
+	ar = e.Execute(context.Background(), dec(model.ActionTrimOwnBuffers, 0, ""))
+	if ar.State != "executed" {
+		t.Fatalf("under-threshold kind refuse: %+v", ar)
+	}
+	if got := e.res.fails[model.ActionTrimOwnBuffers]; got != 0 {
+		t.Fatalf("success must reset consecutive count, got %d", got)
+	}
+}
+
+// StopOwned's 15-minute min-gap must actually be enforced by allow().
+func TestStopOwnedMinGapEnforced(t *testing.T) {
+	rl := newRateLimiter()
+	now := time.Now()
+	if ok, why := rl.allow(model.ActionStopOwned, now); !ok {
+		t.Fatalf("first stop_owned should pass: %s", why)
+	}
+	if ok, why := rl.allow(model.ActionStopOwned, now.Add(time.Minute)); ok || why == "" {
+		t.Fatalf("second stop_owned 1m later must be min-gap refused, got ok=%v why=%q", ok, why)
+	}
+	if ok, why := rl.allow(model.ActionStopOwned, now.Add(16*time.Minute)); !ok {
+		t.Fatalf("third 16m later (past 15m gap) should pass the gap (hour cap=2 still ok): %s", why)
 	}
 }

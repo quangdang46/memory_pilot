@@ -11,6 +11,11 @@
 #   internal/ipc/ipc.go         the daemon's own unix socket at shutdown.
 #   cmd/mempilotd/main.go       the same socket, on the startup path that takes
 #                               over a stale one.
+#   cmd/mempilot-purger/main.go the purger's OWN unix socket
+#                               (/var/tmp/mempilot-purger.sock, a compile-time
+#                               constant): a stale socket from a crashed instance
+#                               blocks rebinding forever (audit 2026-12-09).
+#                               Only that constant path may be removed.
 #
 # Anything else is a violation and must be argued for in review, not added
 # quietly. This gate exists because "clean up a little" is exactly how a memory
@@ -29,6 +34,8 @@ enumerate() {
 #   internal/store/store.go     os.Rename is the atomic-write idiom (tmp ->
 #                               final), not a delete. resolve() refuses paths
 #                               outside the root (ST-11 proves it).
+#   cmd/mempilot-purger/main.go os.Remove(socketPath) where socketPath is the
+#                               compile-time constant documented above.
 allowed_file() {
   case "$1" in
     internal/ledger/ledger.go) return 0 ;;
@@ -36,9 +43,20 @@ allowed_file() {
     cmd/mempilotd/main.go) return 0 ;;
     internal/supervisor/supervisor.go) return 0 ;;
     internal/store/store.go) return 0 ;;
+    cmd/mempilot-purger/main.go) return 0 ;;
     *) return 1 ;;
   esac
 }
+
+# The purger allowance is exactly one constant path: every removal in that
+# file must name socketPath and nothing else (no RemoveAll, no variables).
+if grep -qE 'os\.RemoveAll\(' cmd/mempilot-purger/main.go 2>/dev/null; then
+  echo "ST-13 VIOLATION: RemoveAll in purger"; viol=1
+fi
+bad=$(grep -nE 'os\.Remove\(' cmd/mempilot-purger/main.go 2>/dev/null | grep -v 'os\.Remove(socketPath)' || true)
+if [ -n "$bad" ]; then
+  echo "ST-13 VIOLATION: purger removal outside socketPath:"; echo "  $bad"; viol=1
+fi
 
 hits=$(enumerate)
 if [ -n "$hits" ]; then

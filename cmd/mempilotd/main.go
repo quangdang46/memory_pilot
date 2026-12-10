@@ -938,9 +938,9 @@ func (h *daemonHandler) Handle(ctx context.Context, req ipc.Request) (ipc.Respon
 		// "current mode + allowlist" (CLI help). The report/explain scan
 		// below answered with 827 KB of ledger rows — correct evidence,
 		// wrong question, and unusable interactively.
-		var allow []executor.AllowEntry
+		allow := []executor.AllowEntry{}
 		if h.exec != nil {
-			allow = h.exec.Allowlist()
+			allow = h.exec.Allowlist(policy.Mode(h.mode))
 		}
 		raw, _ := json.Marshal(map[string]any{
 			"mode": h.mode, "allowlist": allow})
