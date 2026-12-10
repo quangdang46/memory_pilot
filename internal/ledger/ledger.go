@@ -46,7 +46,15 @@ func Open(dir, name string) (*Ledger, error) {
 // OpenWith is Open with caller-chosen rotation: the daemon passes its
 // validated config here, so rotate_bytes/ledger_keep from the config file
 // actually govern the ledger (they were validated, then ignored — bead 85m).
+// Non-positive values fall back to defaults: keep<=0 would make prune
+// delete every segment (live one included) and keep<0 panics in prune.
 func OpenWith(dir, name string, rotateBytes int64, keep int) (*Ledger, error) {
+	if rotateBytes <= 0 {
+		rotateBytes = defaultRotateBytes
+	}
+	if keep < 1 {
+		keep = defaultKeep
+	}
 	return openWith(dir, name, rotateBytes, keep)
 }
 
@@ -166,11 +174,15 @@ func (l *Ledger) prune() {
 
 // Rotate closes the current file and starts a new one (T1b). Called by the
 // executor's rotate_own_ledger action and automatically when the size cap is
-// reached.
+// reached. During a failure episode a successful rotation is a recovery
+// signal (the directory accepted a new segment and its header), so it
+// clears the latch via note; a failed rotation reports through note too
+// and leaves the episode latched. Before this, Rotate neither checked
+// nor cleared `failing`, so appends fail-fasted forever after one episode.
 func (l *Ledger) Rotate() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.rotateFile()
+	return l.note(l.rotateFile())
 }
 
 // Append writes one JSON record followed by a newline and fsyncs.
@@ -229,6 +241,40 @@ func (l *Ledger) appendLocked(b []byte) error {
 	if l.f == nil {
 		return fmt.Errorf("ledger closed")
 	}
+	// During an ongoing failure episode (e.g. ENOSPC), do NOT rotate per
+	// Append: each fresh segment fails the same write and prune deletes a
+	// good one to make room — the live daemon burned ledger.0104..0351.
+	// Instead probe with a direct write: if it lands (disk freed, handle
+	// fine again), note(nil) clears the latch and reports recovery; if
+	// it fails, fall through to the one rotate-recovery attempt below.
+	// Returning early here without probing latches `failing` forever,
+	// because note() can then never observe a nil (audit finding).
+	if l.failing {
+		n, perr := l.f.Write(append(b, '\n'))
+		l.size += int64(n)
+		if perr == nil {
+			if serr := l.f.Sync(); serr == nil {
+				return nil // note(nil) in Append clears the latch
+			} else {
+				return serr
+			}
+		}
+		// Probe failed: try the recovery rotation once, then give up
+		// until the next Append probes again. No prune churn: rotation
+		// failure is atomic (partial segment removed, no prune).
+		if rerr := l.rotateFile(); rerr != nil {
+			return fmt.Errorf("ledger unavailable: %w", l.lastErr)
+		}
+		n, err := l.f.Write(append(b, '\n'))
+		l.size += int64(n)
+		if err != nil {
+			return err
+		}
+		if serr := l.f.Sync(); serr != nil {
+			return serr
+		}
+		return nil
+	}
 	if l.size+int64(len(b))+1 > l.rotateBytes {
 		if err := l.rotateFile(); err != nil {
 			// rotation failed (e.g. collision / disk full) — keep writing into
@@ -239,15 +285,6 @@ func (l *Ledger) appendLocked(b []byte) error {
 	}
 	if l.f == nil {
 		return fmt.Errorf("ledger closed")
-	}
-	// In an ongoing failure episode (e.g. ENOSPC), fail fast: retrying via
-	// rotation per Append churns segments — each fresh segment fails the
-	// same write, and prune deletes a good one to make room. The live
-	// daemon burned ledger.0104..0351 this way. `note` already reported
-	// the episode once; it will report the recovery once, when a write
-	// lands again (bead 85m).
-	if l.failing {
-		return fmt.Errorf("ledger unavailable: %w", l.lastErr)
 	}
 	n, err := l.f.Write(append(b, '\n'))
 	l.size += int64(n)

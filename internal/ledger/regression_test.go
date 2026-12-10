@@ -254,6 +254,120 @@ func TestOngoingFailureDoesNotChurnSegments(t *testing.T) {
 	}
 }
 
+// A real failure episode (handle broken and rotation impossible) must
+// not latch forever. Once the underlying condition clears, the next
+// Append must probe, land, clear the latch, and report recovery — else
+// the daemon runs blind and drops every SI-5 record until restart.
+func TestOngoingFailureRecovers(t *testing.T) {
+	dir := t.TempDir()
+	l, err := openWith(dir, "rec", 1<<20, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if err := l.Append(map[string]int{"i": 0}); err != nil {
+		t.Fatal(err)
+	}
+	// Break the handle and make rotation impossible (read-only dir, like
+	// ENOSPC) so the episode is entered.
+	l.f.Close()
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	var events []string
+	l.OnError(func(e error) { events = append(events, e.Error()) })
+	if err := l.Append(map[string]int{"i": 1}); err == nil {
+		t.Fatal("expected failure on broken handle + un-rotatable dir")
+	}
+	if ok, _, _ := l.Health(); ok {
+		t.Fatal("ledger reported healthy while failing")
+	}
+	// Clear the condition (disk freed) — next Append must recover.
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Append(map[string]int{"i": 2}); err != nil {
+		t.Fatalf("ledger did not recover after condition cleared: %v", err)
+	}
+	if ok, _, _ := l.Health(); !ok {
+		t.Fatal("healthy after recovery append")
+	}
+	if len(events) != 2 || events[0] == events[1] {
+		t.Fatalf("expected failure+recovery report pair, got %v", events)
+	}
+	// The recovered record is actually readable.
+	recs, err := l.ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := map[int]bool{}
+	for _, r := range recs {
+		var v map[string]int
+		if json.Unmarshal(r, &v) == nil {
+			found[v["i"]] = true
+		}
+	}
+	if !found[0] || !found[2] {
+		t.Fatalf("records lost across recovery: %v", found)
+	}
+}
+
+// Rotate() is an executor action and a size-cap path; during a failure
+// episode it must neither churn/prune segments nor leave the latch stuck
+// if rotation actually succeeds.
+func TestRotateDuringFailureRecoversAndDoesNotChurn(t *testing.T) {
+	dir := t.TempDir()
+	l, err := openWith(dir, "rr", 1<<20, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	_ = l.Append(map[string]int{"i": 0})
+	l.f.Close()
+	_ = os.Chmod(dir, 0o500)
+	_ = l.Append(map[string]int{"i": 1}) // enter episode
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := filepath.Glob(filepath.Join(dir, "rr.*.jsonl"))
+	if err := l.Rotate(); err != nil {
+		t.Fatalf("rotate should succeed once dir is writable: %v", err)
+	}
+	after, _ := filepath.Glob(filepath.Join(dir, "rr.*.jsonl"))
+	if len(after) != len(before)+1 {
+		t.Fatalf("rotate did not create exactly one new segment: before=%d after=%d", len(before), len(after))
+	}
+	if err := l.Append(map[string]int{"i": 2}); err != nil {
+		t.Fatalf("append after recovery rotate failed: %v", err)
+	}
+	if ok, _, _ := l.Health(); !ok {
+		t.Fatal("ledger unhealthy after recovery rotate + append")
+	}
+}
+
+// OpenWith must normalize bad keep/rotate so callers never get the
+// keep<=0 "delete every segment" or keep<0 panic footgun.
+func TestOpenWithNormalizesBadConfig(t *testing.T) {
+	dir := t.TempDir()
+	l, err := OpenWith(dir, "bad", 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if l.rotateBytes != defaultRotateBytes || l.keep != defaultKeep {
+		t.Fatalf("normalized to rotate=%d keep=%d, want %d/%d", l.rotateBytes, l.keep, defaultRotateBytes, defaultKeep)
+	}
+	for i := 0; i < 5; i++ {
+		if err := l.Append(map[string]int{"i": i}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files, _ := filepath.Glob(filepath.Join(dir, "bad.*.jsonl"))
+	if len(files) == 0 {
+		t.Fatal("keep normalization lost all segments")
+	}
+}
+
 // The daemon validates rotate_bytes/ledger_keep from config, then used to
 // ignore them (ledger.Open hardcoded the defaults — bead 85m). OpenWith
 // must make both fields govern: rotation at the configured byte cap, and
