@@ -901,12 +901,17 @@ func (h *daemonHandler) Handle(ctx context.Context, req ipc.Request) (ipc.Respon
 		tte, lower, conf := h.lastTteS, h.lastLowerS, h.lastConf
 		cal, act := h.lastCalibrated, h.lastActionable
 		fo := h.lastForecast
+		sampled := !h.lastSample.At.IsZero()
 		h.mu.Unlock()
+		if !sampled {
+			raw, _ := json.Marshal(map[string]any{"line": "forecast: no sample yet (daemon warming up)", "sampled": false})
+			return ipc.Response{V: ipc.ProtocolVersion, OK: true, Data: raw}, nil
+		}
 		line := reporting.RenderForecast(reporting.ForecastLine{
 			TteS: tte, LowerS: lower, Confidence: conf, Calibrated: cal, Actionable: act})
 		raw, _ := json.Marshal(map[string]any{"tte_s": tte, "lower_s": lower,
 			"confidence": conf, "calibrated": cal, "actionable": act,
-			"rate_bps": fo.RateBytesS, "line": line})
+			"rate_bps": fo.RateBytesS, "line": line, "sampled": true})
 		return ipc.Response{V: ipc.ProtocolVersion, OK: true, Data: raw}, nil
 	case "relief":
 		// The same computation the automatic path uses, with the pressure gate

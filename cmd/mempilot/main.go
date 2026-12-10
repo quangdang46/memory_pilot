@@ -452,7 +452,17 @@ func floatOf(v any) float64 {
 func doctor(args []string) {
 	raw := fetch("doctor")
 	if hasFlag(args, "--json") {
-		printRaw(raw)
+		// JSON contract: always an array, never JSON null.
+		var probs []string
+		if err := json.Unmarshal(raw, &probs); err != nil {
+			printRaw(raw)
+			return
+		}
+		if probs == nil {
+			probs = []string{}
+		}
+		b, _ := json.Marshal(probs)
+		fmt.Println(string(b))
 		return
 	}
 	var probs []string
@@ -488,6 +498,10 @@ func policy(args []string) {
 	}
 	if err := json.Unmarshal(raw, &d); err != nil {
 		fmt.Fprintln(os.Stderr, "mempilot: policy probe unreadable:", err)
+		os.Exit(exitGeneral)
+	}
+	if d.Mode == "" || len(d.Allowlist) == 0 {
+		fmt.Fprintln(os.Stderr, "mempilot: policy probe unreadable: empty policy payload (old daemon or missing allowlist)")
 		os.Exit(exitGeneral)
 	}
 	fmt.Printf("mode: %s\n\nexecutor allowlist:\n", d.Mode)
