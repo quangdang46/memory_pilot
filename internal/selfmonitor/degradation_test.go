@@ -1,6 +1,7 @@
 package selfmonitor
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -61,6 +62,45 @@ func TestSelfExitRequiresConsecutiveBreaches(t *testing.T) {
 	over()
 	if r := m.SelfExitReason(); r == "" {
 		t.Fatal("no exit reason after 3 consecutive breaches")
+	}
+}
+
+// The hard cap keys on max(RSS, phys_footprint), so the exit reason must
+// name the measurement that actually tripped it. 2026-12-20: the daemon
+// exited three times reporting "own RSS > 400MB" while status showed ~14 MB
+// RSS — the breach was on phys_footprint and the message never said so.
+func TestSelfExitReasonNamesTheTrippingMeasurement(t *testing.T) {
+	// Footprint-driven breach: RSS small, footprint over the cap.
+	m := New(clock.NewFake(time.Unix(0, 0)), config.DefaultsForTests())
+	m.snap.rssBytes.Store(14 << 20)
+	m.snap.footprintBytes.Store(450 << 20)
+	for i := 0; i < overBudgetChecks; i++ {
+		m.ObserveAndMaybeDegrade()
+	}
+	r := m.SelfExitReason()
+	if r == "" {
+		t.Fatal("footprint breach did not trip the exit")
+	}
+	if !strings.Contains(r, "phys_footprint") {
+		t.Errorf("footprint-driven breach must name phys_footprint, got: %q", r)
+	}
+	if strings.Contains(r, "own RSS > ") {
+		t.Errorf("footprint-driven breach must not blame RSS, got: %q", r)
+	}
+
+	// RSS-driven breach: both over the cap, RSS is the larger source.
+	m2 := New(clock.NewFake(time.Unix(0, 0)), config.DefaultsForTests())
+	m2.snap.rssBytes.Store(450 << 20)
+	m2.snap.footprintBytes.Store(420 << 20)
+	for i := 0; i < overBudgetChecks; i++ {
+		m2.ObserveAndMaybeDegrade()
+	}
+	r2 := m2.SelfExitReason()
+	if r2 == "" {
+		t.Fatal("RSS breach did not trip the exit")
+	}
+	if !strings.Contains(r2, "own RSS > ") {
+		t.Errorf("RSS-driven breach must name RSS, got: %q", r2)
 	}
 }
 

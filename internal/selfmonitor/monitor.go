@@ -53,6 +53,11 @@ type Monitor struct {
 	// consecutive over-budget samples for the exit-10 decision.
 	overBudget       atomic.Bool
 	overBudgetStreak atomic.Int64
+	// overBudgetSource names which measurement tripped the hard cap on the
+	// last over-budget sample ("rss" or "footprint"). The cap keys on
+	// max(RSS, phys_footprint) but the exit message used to say only "RSS",
+	// which read as a contradiction whenever the footprint was the trigger.
+	overBudgetSource atomic.Pointer[string]
 	// rssFailStreak counts consecutive samples where self-RSS could not be
 	// read at all. A daemon that cannot measure itself must not report
 	// calm: enough consecutive failures trigger the same self-exit as an
@@ -196,6 +201,18 @@ func (m *Monitor) ObserveAndMaybeDegrade() SelfSnapshot {
 	} else {
 		m.overBudgetStreak.Store(0)
 	}
+	// Record which source tripped the cap so SelfExitReason can name it.
+	// 2026-12-20: the daemon exited three times reporting "own RSS > 400MB"
+	// while status showed ~14 MB RSS — the breach was on phys_footprint,
+	// which the message never mentioned. Store the trigger for honest
+	// reporting (SI-5: uncertainty is always visible).
+	if s.FootprintMB > s.RSSMB {
+		src := "footprint"
+		m.overBudgetSource.Store(&src)
+	} else {
+		src := "rss"
+		m.overBudgetSource.Store(&src)
+	}
 	switch {
 	case over:
 		// nothing to degrade into — the gate closes via Healthy()
@@ -257,6 +274,19 @@ func (m *Monitor) SelfExitReason() string {
 	if m.overBudgetStreak.Load() < overBudgetChecks {
 		return ""
 	}
-	return fmt.Sprintf("own RSS > %dMB for %d consecutive checks: self-protective exit (exit 10)",
-		hardRSSMB, overBudgetChecks)
+	// Name the measurement that actually tripped the cap. The hard limit
+	// keys on max(RSS, phys_footprint); before 2026-12-20 the message said
+	// only "RSS", so a footprint-driven breach read as a lie next to a
+	// status line showing a small RSS.
+	src := "rss"
+	if s := m.overBudgetSource.Load(); s != nil {
+		src = *s
+	}
+	snap := m.Snapshot()
+	if src == "footprint" {
+		return fmt.Sprintf("own phys_footprint > %dMB for %d consecutive checks (rss %.1fMB, footprint %.1fMB): self-protective exit (exit 10)",
+			hardRSSMB, overBudgetChecks, snap.RSSMB, snap.FootprintMB)
+	}
+	return fmt.Sprintf("own RSS > %dMB for %d consecutive checks (rss %.1fMB): self-protective exit (exit 10)",
+		hardRSSMB, overBudgetChecks, snap.RSSMB)
 }
