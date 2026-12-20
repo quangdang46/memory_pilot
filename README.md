@@ -47,7 +47,10 @@
 > Still unproven, and stated as such:
 > - **The graduated kill path has not fired against real pressure.** Unit and
 >   race tests cover the wiring; the first live Warn/Critical will be the
->   field test (`execution-records/2026-11-28-*.md`).
+>   field test (`execution-records/2026-11-28-*.md`). Since 2026-12-19 the
+>   daemon has been running in canary mode: pressure-triggered relief fires,
+>   but the orphan tier finds nothing qualifying and no kill has ever been
+>   executed in the field.
 > - **Thresholds are chosen, not fitted.** No false-positive corpus exists.
 > - **Long-run soak** (72 h) is still calendar-bound.
 > - **`mempilot-purger` is opt-in** — `purge` needs root; without the one-time
@@ -104,11 +107,15 @@ Reasoning for each is in [`docs/00-product/goals-and-non-goals.md`](docs/00-prod
 ## Repository layout
 
 ```
-cmd/                     the four binaries
+cmd/                     the binaries
   ├── mempilotd/         the daemon: sampling, estimator, forecast, policy, ledger
-  ├── mempilot/          the CLI: status, report, explain, relief, service
+  ├── mempilot/          the CLI: status, report, explain, relief, forecast,
+  │                      policy, doctor, run (admission control)
   ├── mpguard/           owner-invoked termination helper (ADR-015)
-  └── mempilot-purger/   root helper for cache purge (opt-in)
+  ├── mempilot-purger/   root helper for cache purge (opt-in)
+  ├── mpcorpus/          deterministic trace-corpus generator (12 traces)
+  └── mpreplay/          replays traces through estimator + forecaster and
+                         verifies manifest hashes (bit-identical, no clock)
 internal/                daemon internals: attribution, classify, executor,
                          forecast, ledger, pipeline, policy, pressure, relief,
                          replay, reporting, store, supervisor, verify, wire
@@ -149,11 +156,13 @@ kill tiers (`enabled`, `orphans_at_warn`, `anomalies`, `purge`, `keep`).
 
 ## Next step
 
-First live fire of the graduated path at real Warn/Critical pressure, then the
-long-run validation queue — 24h daemon run (G-P1), 72h soak (`qh9`), 7-day
-baseline (`2w1`), canary (`sbf`), pre-release replay (G-P6), and the owner
-freeze signature (G-FREEZE). Phase 0 spikes and ADR measurements are complete
-(G-P0 closed).
+First live fire of the graduated path at real Warn/Critical pressure. The
+validation queue is largely executed: 24h daemon run (G-P1), 72h soak (`qh9`),
+7-day baseline (`2w1`), canary mode in config (live since 2026-12-19), and
+pre-release replay (G-P6) all recorded (`execution-records/`). What remains is
+the owner freeze signature (G-FREEZE) and a first field kill, once canary
+proves long-run behavior under real pressure. Phase 0 spikes and ADR
+measurements are complete (G-P0 closed).
 
 ## License
 
