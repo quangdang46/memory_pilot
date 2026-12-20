@@ -4,6 +4,9 @@ package replay
 // to corpus traces + acceptance checks on the estimator/forecast outputs.
 // The corpus is the trace source until longer real recordings exist.
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -85,6 +88,37 @@ func TestSCN006NotAlwaysNoAction(t *testing.T) {
 	}
 	if !sawCritical {
 		t.Errorf("SCN-006: escalation-full never reached Critical")
+	}
+}
+
+// TestManifestMatchesReplay: the committed traces/manifest.json hashes must
+// match what the current estimator/forecast code produces for each trace.
+// The manifest is stale after any replay-behavior change (found by dogfood
+// 2026-12-20: mpreplay -all reported 11/12 MISMATCH because the manifest
+// predated the December pressure/forecast changes and was never regenerated).
+// Fix: run `mpcorpus traces` and commit the new manifest.
+func TestManifestMatchesReplay(t *testing.T) {
+	man, err := os.ReadFile(filepath.Join("..", "..", "traces", "manifest.json"))
+	if err != nil {
+		t.Skip("manifest not present")
+	}
+	var m struct {
+		Hashes map[string]string `json:"hashes"`
+	}
+	if err := json.Unmarshal(man, &m); err != nil {
+		t.Fatalf("manifest is not valid JSON: %v", err)
+	}
+	for _, tr := range loadTraces(t) {
+		_, got := Run(tr)
+		want, ok := m.Hashes[tr.Name]
+		if !ok {
+			t.Errorf("manifest missing hash for trace %q", tr.Name)
+			continue
+		}
+		if got != want {
+			t.Errorf("trace %s: replay hash drifted from manifest\n  got  %s\n  want %s\n  fix: run mpcorpus traces and commit the new manifest",
+				tr.Name, got, want)
+		}
 	}
 }
 

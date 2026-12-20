@@ -44,7 +44,20 @@ func main() {
 	if p != "" && filepath.Ext(p) != ".json" {
 		p += ".json"
 	}
-	rows, hash := replayTrace(filepath.Join(*dir, p))
+	// Guard: replayTrace panics on any read error, which turned a wrong
+	// argument (a directory, a missing name) into a stack trace. Fail with
+	// a usage line and a non-zero exit instead (found by dogfood 2026-12-20:
+	// `mpreplay traces/manifest.json` → panic: read ...: is a directory).
+	full := filepath.Join(*dir, p)
+	if st, err := os.Stat(full); err != nil || st.IsDir() {
+		if p == "" {
+			fmt.Fprintln(os.Stderr, "usage: mpreplay -all | -trace <name> | -traces <dir>")
+			os.Exit(2)
+		}
+		fmt.Fprintf(os.Stderr, "mpreplay: no trace %q (looked in %s)\n", p, *dir)
+		os.Exit(1)
+	}
+	rows, hash := replayTrace(full)
 	for _, r := range rows {
 		b, _ := json.Marshal(r)
 		fmt.Println(string(b))
