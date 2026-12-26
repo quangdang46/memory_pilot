@@ -22,9 +22,9 @@ func asnap(at time.Time, procs ...model.ProcessSample) model.ProcessSnapshot {
 	return model.ProcessSnapshot{At: at, Processes: procs, Quality: model.QualGood}
 }
 
-// A process respawning under the same exe path is a crash loop: each new pid
-// is a spawn event, and five inside the window makes it a loop, not a retry.
-func TestCrashLoopDetection(t *testing.T) {
+// Repeated starts under one executable are recorded as churn, not assumed to
+// be crashes.
+func TestRestartChurnDetection(t *testing.T) {
 	h := &daemonHandler{}
 	base := time.Unix(1793000000, 0)
 	exe := "/Applications/BadApp.app/Contents/MacOS/BadApp"
@@ -37,11 +37,11 @@ func TestCrashLoopDetection(t *testing.T) {
 		h.noteProcPids(asnap(base.Add(time.Duration(i)*15*time.Second),
 			aproc(pid, 1, "BadApp", exe, 200, base)))
 	}
-	// The loop's latest instance is still alive.
+	// The latest instance is still alive at observation time.
 	live := asnap(base.Add(75*time.Second), aproc(1004, 1, "BadApp", exe, 200, base))
-	cands := h.crashLoopCandidates(live)
-	if len(cands) != 1 || cands[0].exe != exe || cands[0].spawns < crashLoopMinSpawns {
-		t.Fatalf("crash loop not detected: %+v", cands)
+	cands := h.restartChurnCandidates(live)
+	if len(cands) != 1 || cands[0].exe != exe || cands[0].spawns < restartChurnMinSpawns {
+		t.Fatalf("restart churn not detected: %+v", cands)
 	}
 	if len(cands[0].pids) != 1 || cands[0].pids[0] != 1004 {
 		t.Fatalf("wrong live pids: %+v", cands[0].pids)
@@ -49,9 +49,8 @@ func TestCrashLoopDetection(t *testing.T) {
 }
 
 // An exe with many live instances is a service with normal churn (Chrome's
-// renderer pool, a fleet of node helpers), not a crash-restart loop — the
-// spawn count alone must not flag it.
-func TestCrashLoopMultiInstanceIsQuiet(t *testing.T) {
+// renderer pool, a fleet of node helpers).
+func TestRestartChurnMultiInstanceIsQuiet(t *testing.T) {
 	h := &daemonHandler{}
 	base := time.Unix(1793000000, 0)
 	exe := "/Applications/Busy.app/Contents/MacOS/Busy"
@@ -66,24 +65,23 @@ func TestCrashLoopMultiInstanceIsQuiet(t *testing.T) {
 		aproc(5002, 1, "Busy", exe, 200, base),
 		aproc(5003, 1, "Busy", exe, 200, base),
 		aproc(5004, 1, "Busy", exe, 200, base))
-	if cands := h.crashLoopCandidates(live); len(cands) != 0 {
-		t.Fatalf("multi-instance service flagged as crash loop: %+v", cands)
+	if cands := h.restartChurnCandidates(live); len(cands) != 0 {
+		t.Fatalf("multi-instance service flagged as restart churn: %+v", cands)
 	}
 }
 
-// A single respawn is a retry, not a loop — the count must reach the floor.
-func TestCrashLoopBelowFloorIsQuiet(t *testing.T) {
+func TestRestartChurnBelowFloorIsQuiet(t *testing.T) {
 	h := &daemonHandler{}
 	base := time.Unix(1793000000, 0)
 	exe := "/opt/bin/flaky"
 	h.noteProcPids(asnap(base.Add(-15 * time.Second)))
-	for i := int32(0); i < crashLoopMinSpawns-1; i++ {
+	for i := int32(0); i < restartChurnMinSpawns-1; i++ {
 		h.noteProcPids(asnap(base.Add(time.Duration(i)*15*time.Second),
 			aproc(2000+i, 1, "flaky", exe, 200, base)))
 	}
 	live := asnap(base.Add(60*time.Second), aproc(2004, 1, "flaky", exe, 200, base))
-	if cands := h.crashLoopCandidates(live); len(cands) != 0 {
-		t.Fatalf("sub-floor respawns flagged as loop: %+v", cands)
+	if cands := h.restartChurnCandidates(live); len(cands) != 0 {
+		t.Fatalf("sub-floor starts flagged as churn: %+v", cands)
 	}
 }
 
@@ -118,8 +116,8 @@ func TestSpikeDetection(t *testing.T) {
 	}
 }
 
-// Spawn history must age out: a loop that stopped an hour ago is not a loop.
-func TestSpawnHistoryExpires(t *testing.T) {
+// Spawn history must age out once it leaves the measurement window.
+func TestRestartChurnHistoryExpires(t *testing.T) {
 	h := &daemonHandler{}
 	base := time.Unix(1793000000, 0)
 	exe := "/opt/bin/old-loop"
@@ -129,9 +127,23 @@ func TestSpawnHistoryExpires(t *testing.T) {
 			aproc(4000+i, 1, "old-loop", exe, 200, base)))
 	}
 	// Jump far past the window with an empty snapshot, then check the key is gone.
-	later := base.Add(crashLoopWindow + time.Hour)
+	later := base.Add(restartChurnWindow + time.Hour)
 	h.noteProcPids(asnap(later))
 	if _, ok := h.spawnTimes[exe]; ok {
 		t.Fatal("expired spawn history was not pruned")
+	}
+}
+
+func TestRestartChurnDoesNotAuthorizeKills(t *testing.T) {
+	for _, level := range []model.PressureLevel{model.LevelWarn, model.LevelCritical} {
+		if anomalyKillAuthorized("restart_churn", level) {
+			t.Fatalf("restart churn authorized a kill at pressure level %d", level)
+		}
+	}
+	if anomalyKillAuthorized("memory_spike", model.LevelWarn) {
+		t.Fatal("memory spike authorized a kill below Critical")
+	}
+	if !anomalyKillAuthorized("memory_spike", model.LevelCritical) {
+		t.Fatal("Critical memory spike did not authorize a kill")
 	}
 }

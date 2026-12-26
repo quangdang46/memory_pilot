@@ -28,10 +28,12 @@
 > large, old, idle, and unprotected, and `mempilotd` invokes it automatically:
 >
 > - **Warn** → cache purge (via the optional root helper `mempilot-purger`),
->   then `mpguard --orphans-only` (only processes whose parent is gone), plus
->   kills for crash-looping apps.
+>   then `mpguard --orphans-only` (only processes whose parent is gone).
+>   Repeated starts of one executable are recorded as `restart_churn`, but do
+>   not authorize a kill because process polling cannot prove the prior instance
+>   crashed.
 > - **Critical** → the full selection, orphans ranked first, plus kills for
->   processes whose footprint spikes by ≥512 MB in one tick.
+>   processes whose footprint spikes by ≥512 MB in one tick and reaches ≥1 GB.
 >
 > Everything it does lands in the ledger: every candidate, every signal, every
 > byte of free memory before and after. Coding agents and their whole
@@ -44,13 +46,13 @@
 > `/usr/bin/footprint` to the megabyte
 > (`evidence/2026-10-26-l1-works-end-to-end.md`).
 >
-> Still unproven, and stated as such:
-> - **The graduated kill path has not fired against real pressure.** Unit and
->   race tests cover the wiring; the first live Warn/Critical will be the
->   field test (`execution-records/2026-11-28-*.md`). Since 2026-12-19 the
->   daemon has been running in canary mode: pressure-triggered relief fires,
->   but the orphan tier finds nothing qualifying and no kill has ever been
->   executed in the field.
+> Live evidence and remaining limits:
+> - **The canary has executed a field kill.** On 2026-12-23, the restart-count
+>   heuristic selected three MuseDesk renderer processes (536 MB total). The
+>   ledger did not establish that they had crashed, so this was not valid
+>   evidence for an automatic crash-loop kill. The daemon now records that
+>   pattern as `restart_churn` without acting on it. The remaining live kill
+>   tiers still need continued observation under real pressure.
 > - **Thresholds are chosen, not fitted.** No false-positive corpus exists.
 > - **Long-run soak** (72 h) is still calendar-bound.
 > - **`mempilot-purger` is opt-in** — `purge` needs root; without the one-time
@@ -156,13 +158,13 @@ kill tiers (`enabled`, `orphans_at_warn`, `anomalies`, `purge`, `keep`).
 
 ## Next step
 
-First live fire of the graduated path at real Warn/Critical pressure. The
-validation queue is largely executed: 24h daemon run (G-P1), 72h soak (`qh9`),
-7-day baseline (`2w1`), canary mode in config (live since 2026-12-19), and
-pre-release replay (G-P6) all recorded (`execution-records/`). What remains is
-the owner freeze signature (G-FREEZE) and a first field kill, once canary
-proves long-run behavior under real pressure. Phase 0 spikes and ADR
-measurements are complete (G-P0 closed).
+Keep the canary running on the safer restart-churn policy and observe the
+remaining relief tiers under real pressure. The validation queue is largely
+executed: 24h daemon run (G-P1), 72h soak (`qh9`), 7-day baseline (`2w1`),
+canary mode in config (live since 2026-12-19), and pre-release replay (G-P6)
+are recorded (`execution-records/`). What remains is the owner freeze
+signature (G-FREEZE) and continued field evidence for the remaining kill
+tiers. Phase 0 spikes and ADR measurements are complete (G-P0 closed).
 
 ## License
 

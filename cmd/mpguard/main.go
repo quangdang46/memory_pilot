@@ -133,9 +133,9 @@ func main() {
 	var cands []victim
 	if pids := parsePidList(*pidList); len(pids) > 0 {
 		// Explicit targets: the daemon names pids it has already judged
-		// (crash-loop, memory spike). The size/idle/age floors exist to find
-		// candidates in a crowd; an explicit pid was chosen deliberately, so
-		// only the identity protections below apply.
+		// (currently, a Critical memory spike). The size/idle/age floors exist
+		// to find candidates in a crowd; an explicit pid was chosen
+		// deliberately, so only the identity protections below apply.
 		cands = explicitVictims(snap, pids, extraKeep)
 	} else {
 		cands = selectVictimsMode(snap, int64(*minMB)<<20, extraKeep, *orphansOnly)

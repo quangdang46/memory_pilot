@@ -163,6 +163,21 @@ autonomously, WezTerm and coding agents untouchable.
   `scripts/install-purger.sh`. The socket protocol is one word — there is
   no command channel to abuse.
 
+### Amendment 3 — 2026-12-26: restart churn is not crash evidence
+
+The canary ledger showed ordinary build tools (`rustc`, `clippy-driver`) being
+classified as crash loops from repeated new PIDs. A 2026-12-23 action also
+terminated three MuseDesk renderer processes from this count-only heuristic.
+The ledger records the process starts and memory effects, but no abnormal exit
+reason; polling cannot tell a crash from a normal short-lived command.
+
+- Repeated starts are now recorded as `restart_churn` for review only. They
+  do not authorize `mpguard --pid`.
+- Critical memory-spike handling retains its existing thresholds and identity
+  protections.
+- Re-enable automatic action for restart churn only if reliable abnormal-exit
+  evidence becomes available.
+
 ## Revisit triggers
 
 - `mpguard` ever terminates a process the owner did not expect, in a way the

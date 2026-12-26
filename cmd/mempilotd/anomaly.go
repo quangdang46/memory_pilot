@@ -11,10 +11,9 @@ import (
 
 // Anomaly detection: two failure shapes the orphan/idle selection cannot see.
 //
-//   - crash_loop: the same executable keeps respawning — an app that crashes
-//     on launch and is restarted by its launcher, or a helper stuck in a
-//     restart cycle. Each instance is young, so mpguard's age floor would
-//     never select it; the daemon names the pids explicitly instead.
+//   - restart_churn: the same executable starts repeatedly. This can indicate
+//     a crash loop, but polling cannot distinguish that from normal short-lived
+//     commands, so it is recorded for review and never authorizes a kill.
 //   - memory_spike: a process whose footprint jumps by hundreds of MB inside
 //     one process tick. It is working, not idle, so the normal selection
 //     skips it — but at Critical, a runaway allocation is exactly what must
@@ -25,17 +24,14 @@ import (
 // daemon's judgement chooses targets; it never signals anything itself.
 
 const (
-	// crashLoopWindow is how far back spawn events count.
-	crashLoopWindow = 10 * time.Minute
-	// crashLoopMinSpawns is the respawn count that makes a loop, not a retry.
-	crashLoopMinSpawns = 5
-	// crashLoopMinMB floors the footprint of instances worth killing — a
-	// 2 MB helper respawning is a nuisance, not a memory problem.
-	crashLoopMinMB = 32
-	// crashLoopMaxInstances caps how many live instances an exe may have and
-	// still count as a loop. Above it the exe is a service with normal
-	// lifecycle churn, not a crash-restart cycle.
-	crashLoopMaxInstances = 3
+	// restartChurnWindow is how far back new process starts count.
+	restartChurnWindow = 10 * time.Minute
+	// restartChurnMinSpawns is the count worth recording for review.
+	restartChurnMinSpawns = 5
+	// restartChurnMinMB ignores tiny helpers that have no meaningful footprint.
+	restartChurnMinMB = 32
+	// restartChurnMaxInstances avoids treating a large worker pool as churn.
+	restartChurnMaxInstances = 3
 	// spikeMinDeltaMB is the single-tick footprint jump that counts as a
 	// spike. Process samples land every 15 s; half a GB in that window is
 	// not normal allocation behaviour.
@@ -47,7 +43,7 @@ const (
 	anomalyCooldown = 10 * time.Minute
 )
 
-// detectAnomalies inspects one process snapshot for crash loops and memory
+// detectAnomalies inspects one process snapshot for restart churn and memory
 // spikes, records what it finds, and — when pressure authorises it — hands
 // the named pids to mpguard. Called from the process-sample tick.
 func (h *daemonHandler) detectAnomalies(snap model.ProcessSnapshot) {
@@ -60,20 +56,17 @@ func (h *daemonHandler) detectAnomalies(snap model.ProcessSnapshot) {
 	h.mu.Unlock()
 
 	var kills []anomalyKill
-	for _, c := range h.crashLoopCandidates(snap) {
-		// Record once per episode per exe, not once per tick — a loop that
-		// persists is one fact, and the ledger is evidence, not a firehose.
-		if h.anomalyRecorded("crash_loop", c.exe, snap.At) {
+	for _, c := range h.restartChurnCandidates(snap) {
+		// Record once per episode per exe, not once per tick.
+		if h.anomalyRecorded("restart_churn", c.exe, snap.At) {
 			h.lg.Append(map[string]any{
-				"kind": "anomaly", "anomaly": "crash_loop", "at": snap.At,
+				"kind": "anomaly", "anomaly": "restart_churn", "at": snap.At,
 				"exe": c.exe, "spawns": c.spawns, "pids": c.pids,
 				"kernel_level": int(level),
 			})
 		}
-		// Crash loops are killed from Warn up: the loop itself is the defect,
-		// and each respawn is a fresh leak window.
-		if level >= model.LevelWarn {
-			kills = append(kills, anomalyKill{trigger: "crash_loop", pids: c.pids})
+		if anomalyKillAuthorized("restart_churn", level) {
+			kills = append(kills, anomalyKill{trigger: "restart_churn", pids: c.pids})
 		}
 	}
 	for _, s := range h.spikeCandidates(snap) {
@@ -88,7 +81,7 @@ func (h *daemonHandler) detectAnomalies(snap model.ProcessSnapshot) {
 		}
 		// A spike means the process is working — killing it is only justified
 		// at Critical, where the alternative is the OOM dialog.
-		if level >= model.LevelCritical {
+		if anomalyKillAuthorized("memory_spike", level) {
 			kills = append(kills, anomalyKill{trigger: "memory_spike", pids: []int32{s.pid}})
 		}
 	}
@@ -106,6 +99,13 @@ func (h *daemonHandler) detectAnomalies(snap model.ProcessSnapshot) {
 		return
 	}
 	h.runAnomalyKills(kills, level, snap.At)
+}
+
+// A new PID only proves that a process started, not that its predecessor
+// crashed. Keep restart churn observational until the platform provides
+// reliable exit-reason evidence.
+func anomalyKillAuthorized(kind string, level model.PressureLevel) bool {
+	return kind == "memory_spike" && level >= model.LevelCritical
 }
 
 type anomalyKill struct {
@@ -130,8 +130,8 @@ func (h *daemonHandler) anomalyRecorded(kind, key string, at time.Time) bool {
 	return true
 }
 
-// crashLoopCandidate is one exe in a respawn loop, with the live pids to kill.
-type crashLoopCandidate struct {
+// restartChurnCandidate is one executable with repeated starts in the window.
+type restartChurnCandidate struct {
 	exe    string
 	spawns int
 	pids   []int32
@@ -162,9 +162,9 @@ type spikeSample struct {
 	deltaMB     int64
 }
 
-// crashLoopCandidates finds executables that spawned too often inside the
-// window and still have live instances worth killing.
-func (h *daemonHandler) crashLoopCandidates(snap model.ProcessSnapshot) []crashLoopCandidate {
+// restartChurnCandidates finds executables with repeated starts and live
+// instances in the measurement window.
+func (h *daemonHandler) restartChurnCandidates(snap model.ProcessSnapshot) []restartChurnCandidate {
 	// Count live instances per exe and their spawn recency is already tracked
 	// by noteProcPids; here we only need exe -> current pids.
 	byExe := map[string][]int32{}
@@ -177,21 +177,16 @@ func (h *daemonHandler) crashLoopCandidates(snap model.ProcessSnapshot) []crashL
 		fp[p.Identity.Pid] = p.FootprintBytes
 		byExe[exe] = append(byExe[exe], p.Identity.Pid)
 	}
-	var out []crashLoopCandidate
+	var out []restartChurnCandidate
 	h.mu.Lock()
 	spawnTimes := h.spawnTimes
 	h.mu.Unlock()
 	for exe, times := range spawnTimes {
-		if len(times) < crashLoopMinSpawns {
+		if len(times) < restartChurnMinSpawns {
 			continue
 		}
 		live := byExe[exe]
-		// A crash loop is a singleton failure: one instance dies, the next
-		// respawns. An exe with many concurrent instances is a busy service
-		// (devin's ten helpers, Chrome's renderer pool, a node fleet) whose
-		// spawns are lifecycle, not crashes — measured live 2026-11-28, every
-		// long-running agent on the machine was flagged without this cap.
-		if len(live) > crashLoopMaxInstances {
+		if len(live) > restartChurnMaxInstances {
 			continue
 		}
 		if len(live) == 0 {
@@ -200,14 +195,14 @@ func (h *daemonHandler) crashLoopCandidates(snap model.ProcessSnapshot) []crashL
 		// Only count instances big enough to matter.
 		var pids []int32
 		for _, pid := range live {
-			if fp[pid] >= crashLoopMinMB<<20 {
+			if fp[pid] >= restartChurnMinMB<<20 {
 				pids = append(pids, pid)
 			}
 		}
 		if len(pids) == 0 {
 			continue
 		}
-		out = append(out, crashLoopCandidate{exe: exe, spawns: len(times), pids: pids})
+		out = append(out, restartChurnCandidate{exe: exe, spawns: len(times), pids: pids})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].spawns > out[j].spawns })
 	return out
@@ -248,16 +243,16 @@ func (h *daemonHandler) spikeCandidates(snap model.ProcessSnapshot) []spikeSampl
 }
 
 // noteProcPids records this snapshot for the next tick's comparisons: which
-// pids are new (spawn events for crash-loop detection) and their footprints
+// pids are new (spawn events for restart-churn detection) and their footprints
 // (for spike deltas).
 func (h *daemonHandler) noteProcPids(snap model.ProcessSnapshot) {
 	now := snap.At
-	cutoff := now.Add(-crashLoopWindow)
+	cutoff := now.Add(-restartChurnWindow)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	// The first snapshot after daemon start is a baseline, not a spawn storm:
 	// every process already running would otherwise count as a fresh spawn and
-	// any exe with enough instances trips crash-loop on tick one.
+	// any executable with enough instances trips restart-churn on tick one.
 	baseline := h.prevProcPids == nil
 	if h.prevProcPids == nil {
 		h.prevProcPids = map[procIdent]bool{}
